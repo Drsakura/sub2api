@@ -4,6 +4,15 @@ on:
   push:
     branches: [dev]
     tags: ['v*']
+    # Tag pushes always run; branch previews only need build inputs.
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/fork-release.md'
+      - 'docs/managed-providers.md'
+      - 'deploy/FORK.md'
+      - '.github/workflows/backend-ci.yml'
+      - '.github/workflows/apple-container-ci.yml'
+      - '.github/workflows/security-scan.yml'
   workflow_dispatch: # Always a dry run, even when started on a tag.
 
 permissions:

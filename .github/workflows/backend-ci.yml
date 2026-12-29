@@ -2,23 +2,36 @@ name: CI
 
 on:
   push:
+    # A release tag points to an already tested commit on main.
+    branches: [main, dev]
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/fork-release.md'
+      - 'docs/managed-providers.md'
+      - 'deploy/FORK.md'
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   shell:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts
         run: |
           /bin/bash -n deploy/apple-container.sh
-          /bin/bash deploy/tests/apple-container-test.sh
+          /bin/bash -n deploy/tests/apple-container-test.sh
           /bin/sh deploy/tests/docker-compose-security-test.sh
           /bin/sh deploy/tests/docker-compose-gateway-env-test.sh
           /bin/sh deploy/tests/docker-runtime-resources-test.sh
+          /bin/sh deploy/tests/docker-fork-runtime-test.sh
           /bin/sh deploy/test-caddyfile-cache.sh
 
   test:

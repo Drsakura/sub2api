@@ -2,9 +2,20 @@ name: Security Scan
 
 on:
   push:
+    branches: [main, dev]
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/fork-release.md'
+      - 'docs/managed-providers.md'
+      - 'deploy/FORK.md'
   pull_request:
   schedule:
     - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: security-scan-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

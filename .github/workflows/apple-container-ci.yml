@@ -1,0 +1,35 @@
+name: Apple container lifecycle
+
+# This test needs BSD stat and plutil. Do not reserve a macOS machine for
+# unrelated Linux releases, documentation or application changes.
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'deploy/apple-container.sh'
+      - 'deploy/.env.example'
+      - 'deploy/tests/apple-container-test.sh'
+      - 'deploy/tests/fixtures/bin/**'
+  pull_request:
+    paths:
+      - 'deploy/apple-container.sh'
+      - 'deploy/.env.example'
+      - 'deploy/tests/apple-container-test.sh'
+      - 'deploy/tests/fixtures/bin/**'
+      - '.github/workflows/apple-container-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple-container:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - run: /bin/bash deploy/tests/apple-container-test.sh
