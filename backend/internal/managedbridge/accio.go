@@ -122,7 +122,7 @@ func (a *Accio) query(ctx context.Context, path, team string, body, dest any) er
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	var env struct {
 		Success bool
 		Data    json.RawMessage
@@ -308,7 +308,7 @@ func (a *Accio) Forward(ctx context.Context, key, path string, body []byte) (*ht
 	}
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if res.StatusCode != 200 || media != "text/event-stream" {
-		res.Body.Close()
+		_ = res.Body.Close()
 		status := res.StatusCode
 		if status < 400 || status > 599 {
 			status = 502

@@ -63,7 +63,8 @@ func guardManagedProviderUpdate(account *Account, input *UpdateAccountInput) err
 		if p, ok := input.Extra[managedProviderKey]; ok && p != account.Extra[managedProviderKey] {
 			return errManagedProviderImmutable
 		}
-		maps.Copy(input.Extra, ManagedProviderExtra(account.Extra[managedProviderKey].(string)))
+		provider, _ := account.Extra[managedProviderKey].(string) // validated by isManagedProviderAccount
+		maps.Copy(input.Extra, ManagedProviderExtra(provider))
 	}
 	if len(input.Credentials) > 0 {
 		if _, ok := input.Credentials["model_mapping"]; !ok || len(input.Credentials) != 1 {

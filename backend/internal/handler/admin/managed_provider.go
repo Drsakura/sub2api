@@ -158,7 +158,7 @@ func (a *managedAdapter) call(ctx context.Context, endpoint string, payload any,
 	if err != nil {
 		return errManagedBridge
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	// Do not propagate URLs, error bodies, or adapter diagnostics to the browser.
 	if r.StatusCode == 409 {
 		return infraerrors.Conflict("MANAGED_PROVIDER_NOT_READY", "Provider authorization not ready or already bound")

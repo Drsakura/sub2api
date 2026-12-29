@@ -31,7 +31,11 @@ func wbTestProvider(t *testing.T, handler http.HandlerFunc) *workBuddy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p.(*workBuddy)
+	wb, ok := p.(*workBuddy)
+	if !ok {
+		t.Fatal("unexpected WorkBuddy provider type")
+	}
+	return wb
 }
 
 func TestWorkBuddyExplicitConfiguration(t *testing.T) {
@@ -155,7 +159,7 @@ func TestWorkBuddyPoolBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	data, err := io.ReadAll(r.Body)
 	if err != nil || string(data) != "data: [DONE]\n\n" || len(r.Header) != 1 || r.Header.Get("Content-Type") != "text/event-stream" || r.Request != nil {
 		t.Fatal("unexpected response or panel details leaked")
@@ -206,7 +210,7 @@ func TestWorkBuddyFailuresAndRedirects(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(r.Body)
-		r.Body.Close()
+		_ = r.Body.Close()
 		if err != nil || r.StatusCode != tc.status || strings.Contains(string(data), wbPanelTestKey) || len(r.Header) != 1 || r.Request != nil || !json.Valid(data) {
 			t.Errorf("panel error not sanitized: status %d", r.StatusCode)
 		}

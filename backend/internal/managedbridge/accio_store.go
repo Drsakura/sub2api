@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -28,7 +27,7 @@ func (a *Accio) vault(key string) (string, cipher.AEAD, []byte, error) {
 	if err != nil {
 		return "", nil, nil, err
 	}
-	file := filepath.Join(a.dir, fmt.Sprintf("%x.enc", sha256.Sum256(raw)))
+	file := fmt.Sprintf("%x.enc", sha256.Sum256(raw))
 	return file, gcm, []byte("accio:v1\x00" + a.clientID + "\x00" + a.callback + "\x00" + a.team), nil
 }
 
@@ -44,12 +43,20 @@ func (a *Accio) save(key string, g *accioGrant) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(a.dir, ".grant-*")
+	root, err := os.OpenRoot(a.dir)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(box.Seal(nil, nil, data, aad))
+	defer func() { _ = root.Close() }()
+	tmp := ".grant-" + randomID()
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Remove(tmp) }()
+	// NewGCMWithRandomNonce generates and prepends a fresh nonce internally.
+	// Its API requires an empty nonce argument, not an externally supplied IV.
+	_, err = f.Write(box.Seal(nil, nil, data, aad)) //nolint:gosec // G407: random nonce is generated inside the standard library.
 	if err == nil {
 		err = f.Sync()
 	}
@@ -60,7 +67,7 @@ func (a *Accio) save(key string, g *accioGrant) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), path)
+	return root.Rename(tmp, path)
 }
 
 func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
@@ -68,10 +75,15 @@ func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 	if err != nil {
 		return nil, err
 	}
+	root, err := os.OpenRoot(a.dir)
+	if err != nil {
+		return nil, errAccio
+	}
+	defer func() { _ = root.Close() }()
 	// Serialize refresh across the old and new workers during a graceful update.
 	// A stale lock after a crash fails closed; never spend a rotating grant twice.
 	for {
-		encrypted, err := os.ReadFile(path)
+		encrypted, err := root.ReadFile(path)
 		if err != nil {
 			return nil, errAccio
 		}
@@ -87,9 +99,9 @@ func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 			return &g, nil
 		}
 		lock := path + ".refresh"
-		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, err := root.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if os.IsExist(err) {
-			info, e := os.Stat(lock)
+			info, e := root.Stat(lock)
 			if e == nil && time.Since(info.ModTime()) > 30*time.Second {
 				return nil, errAccio
 			}
@@ -104,15 +116,15 @@ func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 			return nil, errAccio
 		}
 		_ = f.Close()
-		latest, err := os.ReadFile(path)
+		latest, err := root.ReadFile(path)
 		if err != nil || sha256.Sum256(latest) != sha256.Sum256(encrypted) {
-			_ = os.Remove(lock)
+			_ = root.Remove(lock)
 			if err != nil {
 				return nil, errAccio
 			}
 			continue
 		}
-		defer os.Remove(lock)
+		defer func() { _ = root.Remove(lock) }()
 		next, err := a.token(context.WithoutCancel(ctx), "/api/auth/refresh_token", map[string]string{"accessToken": g.Access, "refreshToken": g.Refresh})
 		if err != nil {
 			return nil, errAccio

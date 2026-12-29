@@ -102,7 +102,7 @@ func (w *workBuddy) readJSON(ctx context.Context, path string, body []byte, resu
 	if err != nil {
 		return 0, err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		return res.StatusCode, fmt.Errorf("workbuddy: panel returned HTTP %d", res.StatusCode)
 	}
@@ -249,7 +249,9 @@ func (w *workBuddy) Forward(ctx context.Context, key, path string, body []byte) 
 	if !hmac.Equal([]byte(w.gatewayKey()), []byte(key)) {
 		return nil, errors.New("workbuddy: invalid gateway key")
 	}
-	if !(path == "/v1/models" && len(body) == 0 || path == "/v1/chat/completions" && len(body) > 0) {
+	models := path == "/v1/models" && len(body) == 0
+	chat := path == "/v1/chat/completions" && len(body) > 0
+	if !models && !chat {
 		return nil, errors.New("workbuddy: unsupported route")
 	}
 	res, err := w.request(ctx, path, body)
@@ -260,8 +262,9 @@ func (w *workBuddy) Forward(ctx context.Context, key, path string, body []byte) 
 	// headers, redirects, trailers or underlying contextual OAuth details.
 	out := &http.Response{StatusCode: res.StatusCode, Header: make(http.Header), ContentLength: -1}
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if res.StatusCode != http.StatusOK || !(media == "application/json" || path == "/v1/chat/completions" && media == "text/event-stream") {
-		res.Body.Close()
+	validMedia := media == "application/json" || chat && media == "text/event-stream"
+	if res.StatusCode != http.StatusOK || !validMedia {
+		_ = res.Body.Close()
 		if out.StatusCode < 400 || out.StatusCode > 599 {
 			out.StatusCode = http.StatusBadGateway
 		}

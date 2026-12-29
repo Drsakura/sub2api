@@ -28,6 +28,28 @@ dc exec -T --user 1000:1000 sub2api sh -c 'test -w /app/runtime && readlink /pro
 
 待服务健康后，启动路径应为 `/app/runtime/<摘要>/sub2api`，不是 `/app/sub2api`。登录确认版本、账号及分组。该覆盖文件只修改应用服务，**不替换 PostgreSQL、Redis 或已有 `/app/data` 挂载**。以后每次操作都要带同一个覆盖文件，重新登录终端后需重新定义 `dc`。不要运行 `down -v`。
 
+## 不能从镜像仓库拉取时
+
+在 Linux 服务器上下载对应架构的**完整镜像**。先在 GitHub 发布页核对版本及摘要。以下示例只会载入本地镜像，不会重建或启动服务。`tag` 必须和 `.env` 的 `SUB2API_FORK_TAG` 相同。
+
+```bash
+(
+  set -euo pipefail
+  tag=v1.0.0
+  case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) exit 1;; esac
+  name="sub2api-docker_${tag#v}_linux_${arch}.tar.gz"
+  url="https://github.com/Drsakura/sub2api/releases/download/$tag"
+  cd "$(mktemp -d)"
+  curl -fL --retry 3 -o "$name" "$url/$name"
+  curl -fL --retry 3 -o checksums.txt "$url/checksums.txt"
+  awk -v f="$name" '$2==f {print}' checksums.txt | sha256sum --check --strict -
+  docker load -i "$name"
+  docker run --rm --pull never "ghcr.io/drsakura/sub2api:$tag" -version
+)
+```
+
+确认输出版本正确，再按上面的首次部署步骤操作，跳过 `dc pull sub2api`。`sub2api_` 开头的普通归档只含可执行文件，**不能**用于 `docker load`。校验和用于检测文件损坏，不能代替可信的发布签名。
+
 ## 更新和恢复规则
 
 | 操作 | 行为 |

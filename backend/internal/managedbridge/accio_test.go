@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,7 +51,9 @@ func TestAccioBindingAndRestart(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/oauth/token", "/api/auth/refresh_token":
 			if r.URL.Path == "/api/oauth/token" {
-				h := sha256.Sum256([]byte(req["codeVerifier"].(string)))
+				verifier, ok := req["codeVerifier"].(string)
+				require.True(t, ok)
+				h := sha256.Sum256([]byte(verifier))
 				require.Equal(t, challenge, base64.RawURLEncoding.EncodeToString(h[:]))
 			} else {
 				renewals.Add(1)
@@ -103,7 +106,7 @@ func TestAccioBindingAndRestart(t *testing.T) {
 	require.Equal(t, binding.Key, again.Key)
 	path, _, _, err := a.vault(binding.Key)
 	require.NoError(t, err)
-	file, err := os.ReadFile(path)
+	file, err := os.ReadFile(filepath.Join(dir, path))
 	require.NoError(t, err)
 	require.NotContains(t, string(file), access)
 	require.NotContains(t, string(file), refresh)
@@ -113,6 +116,10 @@ func TestAccioBindingAndRestart(t *testing.T) {
 	other.client.Transport = transport
 	g, err := other.load(ctx, binding.Key)
 	require.NoError(t, err)
+	require.NoError(t, a.save(binding.Key, g))
+	second, err := os.ReadFile(filepath.Join(dir, path))
+	require.NoError(t, err)
+	require.NotEqual(t, file, second, "writing the same grant must use a new nonce")
 	g.Expiry = 1
 	require.NoError(t, a.save(binding.Key, g))
 	var wg sync.WaitGroup
@@ -128,7 +135,7 @@ func TestAccioBindingAndRestart(t *testing.T) {
 	require.Equal(t, int32(1), renewals.Load())
 	reply, err := other.Forward(ctx, binding.Key, "/v1/chat/completions", []byte(`{"model":"test-one","team_id":"other","messages":[{"role":"user","content":"Hi"}]}`))
 	require.NoError(t, err)
-	defer reply.Body.Close()
+	defer func() { _ = reply.Body.Close() }()
 	body, err := io.ReadAll(reply.Body)
 	require.NoError(t, err)
 	require.Contains(t, string(body), "hello")

@@ -82,7 +82,7 @@ func Handler(adminKey string, p Provider) http.Handler {
 			write(w, nil, err)
 			return
 		}
-		defer out.Body.Close()
+		defer func() { _ = out.Body.Close() }()
 		media := out.Header.Get("Content-Type")
 		w.Header().Set("Content-Type", media)
 		w.WriteHeader(out.StatusCode)

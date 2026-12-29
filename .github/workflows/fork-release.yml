@@ -92,10 +92,23 @@ jobs:
           set -euo pipefail
           docker build -f Dockerfile.fork --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" -t fork-test .
           docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime fork-test -version 2>&1 | grep -F "Sub2API $VERSION (commit: $GITHUB_SHA,"
+      - name: Export the tested image for installations without registry access
+        run: |
+          set -euo pipefail
+          image="ghcr.io/drsakura/sub2api:v$VERSION"
+          archive="sub2api-docker_${VERSION}_linux_${ARCH}.tar.gz"
+          docker tag fork-test "$image"
+          docker save "$image" | gzip -1 > "$archive"
+          gzip -t "$archive"
+          docker load -i "$archive"
+          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime "$image" -version 2>&1 | grep -F "Sub2API $VERSION (commit: $GITHUB_SHA,"
       - uses: actions/upload-artifact@v7
         with:
           name: fork-linux-${{ matrix.arch }}
-          path: sub2api_*_linux_${{ matrix.arch }}.tar.gz
+          path: |
+            sub2api_*_linux_${{ matrix.arch }}.tar.gz
+            sub2api-docker_*_linux_${{ matrix.arch }}.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 3
 
@@ -145,7 +158,9 @@ jobs:
             tar -xOzf "$archive" sub2api > "../dist/linux_$arch/sub2api"
             test -s "../dist/linux_$arch/sub2api"
             chmod 755 "../dist/linux_$arch/sub2api"
-            sha256sum "$archive" >> checksums.txt
+            image_archive="sub2api-docker_${VERSION}_linux_${arch}.tar.gz"
+            gzip -t "$image_archive"
+            sha256sum "$archive" "$image_archive" >> checksums.txt
           done
           sha256sum -c checksums.txt
       - name: Sign the exact manifest bytes without writing the private key to disk
@@ -183,8 +198,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          files=(assets/sub2api_"${VERSION}"_linux_{amd64,arm64}.tar.gz assets/checksums.txt)
+          files=(assets/sub2api{,-docker}_"${VERSION}"_linux_{amd64,arm64}.tar.gz assets/checksums.txt deploy/docker-compose.fork.yml)
           if [[ -f assets/checksums.txt.sig ]]; then files+=(assets/checksums.txt.sig); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "Sub2API Fork $GITHUB_REF_NAME" --generate-notes --notes "Docker: $IMAGE:$GITHUB_REF_NAME" "${files[@]}"
+            --title "Sub2API 中文版 $GITHUB_REF_NAME" --generate-notes \
+            --notes "镜像：$IMAGE:$GITHUB_REF_NAME 。无法拉取时请使用对应架构的 sub2api-docker 压缩包。 [部署和回退](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/deploy/FORK.md) · [Accio Team 与 WorkBuddy 接入条件](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/managed-providers.md)。新增供应商默认关闭，真实授权及扣费需自行验证。" "${files[@]}"
           docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$GITHUB_REF_NAME"

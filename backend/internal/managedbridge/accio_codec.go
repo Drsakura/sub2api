@@ -26,7 +26,7 @@ type accioObject = map[string]any
 
 func accioID() string {
 	var b [16]byte
-	rand.Read(b[:])
+	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
 
@@ -65,7 +65,7 @@ func accioParts(content any) ([]accioObject, string, error) {
 					return nil, "", errAccioInput
 				}
 				if s != "" {
-					text.WriteString(s)
+					_, _ = text.WriteString(s)
 					parts = append(parts, accioObject{"text": s})
 				}
 			case "image_url":
@@ -334,9 +334,9 @@ func (d *accioDecoder) event(delta accioObject, finish any) {
 		}
 		chunk["choices"] = []accioObject{{"index": 0, "delta": delta, "finish_reason": finish}}
 	}
-	d.buf.WriteString("data: ")
+	_, _ = d.buf.WriteString("data: ")
 	_ = json.NewEncoder(&d.buf).Encode(chunk)
-	d.buf.WriteByte('\n')
+	_ = d.buf.WriteByte('\n')
 }
 
 func (d *accioDecoder) call(v any) error {
@@ -369,7 +369,7 @@ func (d *accioDecoder) call(v any) error {
 		if rest, ok := strings.CutPrefix(s, call.args.String()); ok {
 			s = rest
 		}
-		call.args.WriteString(s)
+		_, _ = call.args.WriteString(s)
 	}
 	return nil
 }
@@ -406,7 +406,7 @@ func (d *accioDecoder) frame(raw []byte) error {
 			if d.stream {
 				d.event(accioObject{key: s}, nil)
 			} else {
-				b.WriteString(s)
+				_, _ = b.WriteString(s)
 			}
 		}
 		if err := d.call(accioField(p, "function_call", "functionCall")); err != nil {
@@ -449,7 +449,7 @@ func (d *accioDecoder) finalize() error {
 		if len(d.usage) > 0 {
 			d.event(nil, nil)
 		}
-		d.buf.WriteString("data: [DONE]\n\n")
+		_, _ = d.buf.WriteString("data: [DONE]\n\n")
 		return nil
 	}
 	message := accioObject{"role": "assistant", "content": d.text.String()}
@@ -505,10 +505,10 @@ func (d *accioDecoder) Read(p []byte) (int, error) {
 	if d.buf.Len() == 0 && d.err == nil {
 		d.err = d.pump()
 		if d.err != nil {
-			d.Close()
+			_ = d.Close()
 			if d.err != io.EOF {
 				d.buf.Reset()
-				d.buf.WriteString("data: {\"error\":{\"message\":\"provider_unavailable\",\"type\":\"server_error\"}}\n\n")
+				_, _ = d.buf.WriteString("data: {\"error\":{\"message\":\"provider_unavailable\",\"type\":\"server_error\"}}\n\n")
 			}
 		}
 	}
@@ -535,7 +535,7 @@ func accioResponse(ctx context.Context, body io.ReadCloser, model string, stream
 	// immediately. Errors after the first delta get a sanitized SSE error only.
 	d.err = d.pump()
 	if d.err != nil {
-		d.Close()
+		_ = d.Close()
 	}
 	if d.err != nil && d.err != io.EOF {
 		return nil, errAccioOutput

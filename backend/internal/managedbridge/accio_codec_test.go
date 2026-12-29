@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+func codecValue[T any](t *testing.T, value any) T {
+	t.Helper()
+	v, ok := value.(T)
+	if !ok {
+		t.Fatalf("unexpected value type %T, want %T", value, v)
+	}
+	return v
+}
+
 func TestAccioCodecRequest(t *testing.T) {
 	request := `{
 	 "team_id":"other","token":"untrusted","model":"other","temperature":0,
@@ -36,23 +45,27 @@ func TestAccioCodecRequest(t *testing.T) {
 	if m["model"] != "wire-model" || m["team_id"] != "bound" || m["token"] != nil || m["request_id"] != m["user_request_id"] || m["message_id"] == m["request_id"] {
 		t.Fatal("caller could override binding, or invalid identifiers")
 	}
-	if m["system_instruction"] != "first\n\nsecond" || m["temperature"] != 0.0 || m["max_output_tokens"] != 50 || m["stop_sequences"].([]string)[0] != "!" {
+	if m["system_instruction"] != "first\n\nsecond" || m["temperature"] != 0.0 || m["max_output_tokens"] != 50 || codecValue[[]string](t, m["stop_sequences"])[0] != "!" {
 		t.Fatal("incorrect generation options")
 	}
-	if !strings.Contains(m["tools"].([]accioObject)[0]["parameters_json"].(string), "filePath") {
+	tool := codecValue[[]accioObject](t, m["tools"])[0]
+	if !strings.Contains(codecValue[string](t, tool["parameters_json"]), "filePath") {
 		t.Fatal("schema changed")
 	}
-	items := m["contents"].([]accioObject)
-	part := func(i int) accioObject { return items[i]["parts"].([]accioObject)[0] }
-	if len(items) != 5 || items[1]["role"] != "model" || !strings.Contains(part(1)["function_call"].(accioObject)["args_json"].(string), "filePath") {
+	items := codecValue[[]accioObject](t, m["contents"])
+	part := func(i int, key string) accioObject {
+		first := codecValue[[]accioObject](t, items[i]["parts"])[0]
+		return codecValue[accioObject](t, first[key])
+	}
+	if len(items) != 5 || items[1]["role"] != "model" || !strings.Contains(codecValue[string](t, part(1, "function_call")["args_json"]), "filePath") {
 		t.Fatalf("invalid contents: %v", items)
 	}
 	for i, name := range []string{"a", "b"} {
-		if part(i + 2)["function_response"].(accioObject)["name"] != name {
+		if part(i+2, "function_response")["name"] != name {
 			t.Error("lost tool pairing")
 		}
 	}
-	if part(4)["inline_data"].(accioObject)["mime_type"] != "image/png" {
+	if part(4, "inline_data")["mime_type"] != "image/png" {
 		t.Error("tool image not deferred")
 	}
 }
@@ -95,7 +108,7 @@ func TestAccioCodecCompletions(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(r.Body)
-		r.Body.Close()
+		_ = r.Body.Close()
 		if err != nil || b.closed.Load() != 1 || r.StatusCode != 200 {
 			t.Fatalf("unexpected read/close: %v, %d", err, b.closed.Load())
 		}
@@ -162,7 +175,7 @@ func TestAccioCodecLengthStopAndEarlyClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(r.Body)
-		r.Body.Close()
+		_ = r.Body.Close()
 		if err != nil || !strings.Contains(string(data), tc.want) {
 			t.Fatalf("want %s; got %s", tc.want, data)
 		}
@@ -172,8 +185,8 @@ func TestAccioCodecLengthStopAndEarlyClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Body.Close()
-	r.Body.Close()
+	_ = r.Body.Close()
+	_ = r.Body.Close()
 	if b.closed.Load() != 1 {
 		t.Error("downstream close did not free the upstream exactly once")
 	}
@@ -183,13 +196,13 @@ func TestAccioCodecFirstDeltaAndCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	in, out := io.Pipe()
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 	result := make(chan error, 1)
 	first := make(chan string, 1)
 	go func() {
 		r, err := accioResponse(ctx, in, "m", true)
 		if err == nil {
-			defer r.Body.Close()
+			defer func() { _ = r.Body.Close() }()
 			reader := bufio.NewReader(r.Body)
 			line, _ := reader.ReadString('\n')
 			first <- line
