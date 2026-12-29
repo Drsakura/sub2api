@@ -15,7 +15,7 @@
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('common.name') }}</label>
           <UpstreamGroupSyncButton
-            v-if="account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream')"
+            v-if="!managedLabel && (account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream'))"
             v-model:name="form.name"
             v-model:notes="form.notes"
             :source="upstreamGroupSource"
@@ -25,7 +25,7 @@
           />
         </div>
         <input v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
-        <p v-if="account.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
+        <p v-if="!managedLabel && account.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
           {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
         </p>
       </div>
@@ -40,6 +40,8 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
+      <p v-if="managedLabel" class="input-hint">{{ t('admin.accounts.managed.editHint', { provider: managedLabel }) }}</p>
+      <template v-else>
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div v-if="!isCNApiKeyAccount || editApiProtocol !== 'adaptive'">
@@ -1926,6 +1928,7 @@
         :platform="account.platform"
         :type="account.type"
       />
+      </template>
 
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div>
@@ -1994,7 +1997,7 @@
             }}
           </p>
           <div
-            v-if="account?.type === 'apikey'"
+            v-if="!managedLabel && account?.type === 'apikey'"
             class="mt-3 flex items-center justify-between gap-3"
           >
             <div class="min-w-0">
@@ -2031,6 +2034,7 @@
         </p>
       </div>
 
+      <template v-if="!managedLabel">
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
@@ -2926,6 +2930,7 @@
           <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
         </div>
       </div>
+      </template>
 
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="flex items-center justify-between">
@@ -2956,7 +2961,7 @@
       </div>
 
       <div
-        v-if="account?.platform === 'openai'"
+        v-if="!managedLabel && account?.platform === 'openai'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="space-y-2">
@@ -3613,6 +3618,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 
 import { adminAPI } from '@/api/admin'
+import { managedProviderLabel } from '@/constants/managedProviders'
 import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import type {
@@ -3752,6 +3758,7 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+const managedLabel = computed(() => managedProviderLabel(props.account?.extra?.managed_provider))
 const emit = defineEmits<{
   close: []
   updated: [account: Account]
@@ -6122,6 +6129,11 @@ const handleSubmit = async () => {
     // load_factor: 空值/NaN/0/负数 时发送 0（后端约定 <= 0 = 清除）
     updatePayload.load_factor = resolveOptionalPositiveIntInput(form.load_factor) ?? 0
     updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
+    if (managedLabel.value) {
+      delete updatePayload.proxy_id
+      await submitUpdateAccount(accountID, updatePayload)
+      return
+    }
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name
       if (form.notes === (props.account.notes || '')) delete updatePayload.notes

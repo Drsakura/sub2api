@@ -8,7 +8,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const updateCacheKey = "update:latest"
+// Never pick up a release cached before switching from the upstream image.
+const updateCacheKey = "update:drsakura/sub2api:latest"
 
 type updateCache struct {
 	rdb *redis.Client

@@ -39,6 +39,8 @@ env:
 
 jobs:
   prepare:
+    # Fork releases are handled separately, without Docker Hub or announcement jobs.
+    if: github.repository == 'Wei-Shaw/sub2api'
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.plan.outputs.sha }}

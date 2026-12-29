@@ -1,0 +1,6 @@
+**
+!dist/linux_amd64/sub2api
+!dist/linux_arm64/sub2api
+!backend/resources/**
+!deploy/docker-entrypoint.sh
+!deploy/fork-runtime.sh

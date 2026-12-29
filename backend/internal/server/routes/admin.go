@@ -361,6 +361,11 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 }
 
 func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	managed := admin.Group("/managed-providers/:provider")
+	managed.POST("/start", h.Admin.Account.ManagedProviderStart)
+	managed.GET("/status/:flow_id", h.Admin.Account.ManagedProviderStatus)
+	managed.POST("/complete", h.Admin.Account.ManagedProviderComplete)
+
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)

@@ -80,6 +80,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 import CreateAccountModal from '../CreateAccountModal.vue'
+import { managedProviderAPI } from '@/api/admin/managedProviders'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -204,6 +205,103 @@ async function openCodexImportStep(toggleClicks = 0) {
   await wrapper.get('form#create-account-form').trigger('submit.prevent')
   return wrapper
 }
+
+describe('CreateAccountModal managed providers', () => {
+  const auth = { flow_id: 'a'.repeat(43), authorization_url: 'https://example.test/login', expires_in: 60 }
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    createAccountMock.mockReset()
+    vi.spyOn(window, 'open').mockReturnValue(null)
+    vi.spyOn(managedProviderAPI, 'start').mockResolvedValue(auth)
+    vi.spyOn(managedProviderAPI, 'status').mockResolvedValue({ status: 'ready', account_label: 'Team A' })
+    vi.spyOn(managedProviderAPI, 'complete').mockResolvedValue({ id: 42 } as any)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.mocked(window.open).mockRestore()
+    vi.mocked(managedProviderAPI.start).mockRestore()
+    vi.mocked(managedProviderAPI.status).mockRestore()
+    vi.mocked(managedProviderAPI.complete).mockRestore()
+  })
+
+  it.each(['accio', 'workbuddy'] as const)('creates %s only after the server confirms authorization', async provider => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('input[type="password"]').setValue('not-forwarded')
+    await wrapper.get(`[data-testid="platform-button-${provider}"]`).trigger('click')
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    expect(wrapper.text().includes('admin.accounts.managed.workbuddyNotice')).toBe(provider === 'workbuddy')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Team account')
+    await wrapper.get('[data-testid="select-pricing-groups"]').trigger('click')
+    const submit = wrapper.get('[data-tour="account-form-submit"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    expect(managedProviderAPI.complete).not.toHaveBeenCalled()
+    vi.mocked(managedProviderAPI.status).mockResolvedValueOnce({status:'pending'})
+    await wrapper.get('[data-testid="managed-auth-start"]').trigger('click')
+    await flushPromises()
+    expect(managedProviderAPI.start).toHaveBeenCalledWith(provider, expect.any(AbortSignal))
+    expect(wrapper.get('a[target="_blank"]').attributes('href')).toBe(auth.authorization_url)
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(submit.attributes('disabled')).toBeDefined()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(wrapper.text()).toContain('Team A')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(managedProviderAPI.complete).not.toHaveBeenCalled()
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(managedProviderAPI.complete).toHaveBeenCalledWith(provider, auth.flow_id, {
+      name:'Team account', notes:'', group_ids:[1,2], type:'apikey', platform:'openai',
+      extra:{managed_provider:provider}, expires_at:null, auto_pause_on_expired:true,
+      priority:1, concurrency:3, rate_multiplier:1, load_factor:undefined
+    })
+    expect(createAccountMock).not.toHaveBeenCalled()
+    expect(wrapper.emitted('created')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('cancels polling when changing provider and expires unused authorization', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Accio Team')
+    await wrapper.get('[data-testid="managed-auth-start"]').trigger('click')
+    await flushPromises()
+    await selectButtonByText(wrapper, 'WorkBuddy')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(managedProviderAPI.status).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="managed-auth-start"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(wrapper.text()).toContain('Team A')
+    await vi.advanceTimersByTimeAsync(57000)
+    expect(wrapper.get('[role="alert"]').text()).toContain('managed.expired')
+    expect(wrapper.get('[data-tour="account-form-submit"]').attributes('disabled')).toBeDefined()
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(wrapper.find('[data-testid="managed-auth-start"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('common.next')
+    wrapper.unmount()
+  })
+
+  it('does not open unsafe URLs or create accounts after a configuration error', async () => {
+    const wrapper = mountModal()
+    const replace = vi.fn(), close = vi.fn()
+    vi.mocked(window.open).mockReturnValue({ location: { replace }, close } as any)
+    vi.mocked(managedProviderAPI.start).mockResolvedValueOnce({ ...auth, authorization_url:'javascript:alert(1)' })
+      .mockRejectedValueOnce({ message:'Provider not configured' })
+    await selectButtonByText(wrapper, 'Accio Team')
+    const start = wrapper.get('[data-testid="managed-auth-start"]')
+    await start.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('managed.failed')
+    await start.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('Provider not configured')
+    expect(replace).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledTimes(2)
+    expect(managedProviderAPI.complete).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
   beforeEach(() => {

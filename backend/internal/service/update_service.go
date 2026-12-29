@@ -6,14 +6,16 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -30,13 +32,8 @@ var (
 )
 
 const (
-	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
-
-	// Security: allowed download domains for updates
-	allowedDownloadHost = "github.com"
-	allowedAssetHost    = "objects.githubusercontent.com"
+	githubRepo     = "Drsakura/sub2api"
 
 	// Security: max download size (500MB)
 	maxDownloadSize = 500 * 1024 * 1024
@@ -169,7 +166,9 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 // PerformUpdate downloads and applies the update
 // Uses atomic file replacement pattern for safe in-place updates
 func (s *UpdateService) PerformUpdate(ctx context.Context) error {
-	info, err := s.CheckUpdate(ctx, true)
+	// A stale cache is useful for the UI, but never install a cached release
+	// when GitHub is unavailable or the release has been withdrawn.
+	info, err := s.fetchLatestRelease(ctx)
 	if err != nil {
 		return err
 	}
@@ -178,39 +177,17 @@ func (s *UpdateService) PerformUpdate(ctx context.Context) error {
 		return ErrNoUpdateAvailable
 	}
 
-	return s.applyReleaseAssets(ctx, info.ReleaseInfo.Assets)
+	s.saveToCache(ctx, info)
+	return s.applyReleaseAssets(ctx, info.LatestVersion, info.ReleaseInfo.Assets)
 }
 
 // applyReleaseAssets downloads the platform archive from the given release assets,
 // verifies its checksum, and atomically swaps the running binary.
 // Shared by PerformUpdate (latest) and RollbackToVersion (specific older version).
-func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []Asset) error {
-	// Find matching archive and checksum for current platform
-	archiveName := s.getArchiveName()
-	var downloadURL string
-	var checksumURL string
-
-	for _, asset := range releaseAssets {
-		if strings.Contains(asset.Name, archiveName) && !strings.HasSuffix(asset.Name, ".txt") {
-			downloadURL = asset.DownloadURL
-		}
-		if asset.Name == "checksums.txt" {
-			checksumURL = asset.DownloadURL
-		}
-	}
-
-	if downloadURL == "" {
-		return fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-
-	// SECURITY: Validate download URL is from trusted domain
-	if err := validateDownloadURL(downloadURL); err != nil {
-		return fmt.Errorf("invalid download URL: %w", err)
-	}
-	if checksumURL != "" {
-		if err := validateDownloadURL(checksumURL); err != nil {
-			return fmt.Errorf("invalid checksum URL: %w", err)
-		}
+func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, releaseAssets []Asset) error {
+	assets, err := selectForkAssets(version, releaseAssets)
+	if err != nil {
+		return err
 	}
 
 	// Resolve canonical on-disk executable path (safe across multiple hot reloads on Linux
@@ -231,16 +208,13 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	// Download archive
-	archivePath := filepath.Join(tempDir, filepath.Base(downloadURL))
-	if err := s.downloadFile(ctx, downloadURL, archivePath); err != nil {
+	archivePath := filepath.Join(tempDir, filepath.Base(assets.archive))
+	if err := s.downloadFile(ctx, assets.archive, archivePath); err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
 
-	// Verify checksum if available
-	if checksumURL != "" {
-		if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
-			return fmt.Errorf("checksum verification failed: %w", err)
-		}
+	if err := s.verifyChecksum(ctx, archivePath, assets); err != nil {
+		return fmt.Errorf("checksum verification failed: %w", err)
 	}
 
 	// Extract binary from archive (preserve .exe extension on Windows so preflight CreateProcess succeeds)
@@ -402,7 +376,7 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 		}
 	}
 
-	return s.applyReleaseAssets(ctx, assets)
+	return s.applyReleaseAssets(ctx, target, assets)
 }
 
 // fetchRollbackCandidates fetches recent releases and keeps the newest
@@ -416,7 +390,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 	seen := make(map[string]bool, len(releases))
 	candidates := make([]*GitHubRelease, 0, maxRollbackVersions)
 	for _, r := range releases {
-		if r == nil || r.Draft || r.Prerelease {
+		if r == nil || r.Draft || r.Prerelease || !stableTag.MatchString(r.TagName) {
 			continue
 		}
 		v := strings.TrimPrefix(r.TagName, "v")
@@ -450,6 +424,9 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		return nil, err
 	}
 
+	if release == nil || release.Draft || release.Prerelease || !stableTag.MatchString(release.TagName) {
+		return nil, fmt.Errorf("expected a stable vX.Y.Z release from %s", githubRepo)
+	}
 	latestVersion := strings.TrimPrefix(release.TagName, "v")
 
 	assets := make([]Asset, len(release.Assets))
@@ -481,43 +458,62 @@ func (s *UpdateService) downloadFile(ctx context.Context, downloadURL, dest stri
 	return s.githubClient.DownloadFile(ctx, downloadURL, dest, maxDownloadSize)
 }
 
-func (s *UpdateService) getArchiveName() string {
-	osName := runtime.GOOS
-	arch := runtime.GOARCH
-	return fmt.Sprintf("%s_%s", osName, arch)
+var stableTag = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+
+type forkAssets struct{ archive, manifest, signature string }
+
+// Accept only assets for this exact repository, version and platform. GitHub's
+// API returns browser_download_url before the redirect to its asset CDN.
+func selectForkAssets(version string, assets []Asset) (forkAssets, error) {
+	var out forkAssets
+	if !stableTag.MatchString("v" + version) {
+		return out, fmt.Errorf("invalid release version")
+	}
+	base := "https://github.com/" + githubRepo + "/releases/download/v" + version + "/"
+	name := fmt.Sprintf("sub2api_%s_%s_%s", version, runtime.GOOS, runtime.GOARCH)
+	for _, a := range assets {
+		var field *string
+		switch a.Name {
+		case name + ".tar.gz", name + ".zip":
+			field = &out.archive
+		case "checksums.txt":
+			field = &out.manifest
+		case "checksums.txt.sig":
+			field = &out.signature
+		default:
+			continue
+		}
+		if *field != "" || a.DownloadURL != base+a.Name {
+			return out, fmt.Errorf("duplicate or untrusted release asset: %s", a.Name)
+		}
+		*field = a.DownloadURL
+	}
+	if out.archive == "" {
+		return out, fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	if out.manifest == "" {
+		return out, fmt.Errorf("release missing required checksums.txt")
+	}
+	return out, nil
 }
 
-// validateDownloadURL checks if the URL is from an allowed domain
-// SECURITY: This prevents SSRF and ensures downloads only come from trusted GitHub domains
-func validateDownloadURL(rawURL string) error {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-
-	// Must be HTTPS
-	if parsedURL.Scheme != "https" {
-		return fmt.Errorf("only HTTPS URLs are allowed")
-	}
-
-	// Check against allowed hosts
-	host := parsedURL.Host
-	// GitHub release URLs can be from github.com or objects.githubusercontent.com
-	if host != allowedDownloadHost &&
-		!strings.HasSuffix(host, "."+allowedDownloadHost) &&
-		host != allowedAssetHost &&
-		!strings.HasSuffix(host, "."+allowedAssetHost) {
-		return fmt.Errorf("download from untrusted host: %s", host)
-	}
-
-	return nil
-}
-
-func (s *UpdateService) verifyChecksum(ctx context.Context, filePath, checksumURL string) error {
-	// Download checksums file
-	checksumData, err := s.githubClient.FetchChecksumFile(ctx, checksumURL)
+func (s *UpdateService) verifyChecksum(ctx context.Context, filePath string, assets forkAssets) error {
+	checksumData, err := s.githubClient.FetchChecksumFile(ctx, assets.manifest)
 	if err != nil {
 		return fmt.Errorf("failed to download checksums: %w", err)
+	}
+	if key := strings.TrimSpace(os.Getenv("UPDATE_ED25519_PUBLIC_KEY")); key != "" {
+		pub, err := base64.StdEncoding.DecodeString(key)
+		if err != nil || len(pub) != ed25519.PublicKeySize {
+			return fmt.Errorf("invalid UPDATE_ED25519_PUBLIC_KEY")
+		}
+		if assets.signature == "" {
+			return fmt.Errorf("missing required checksums.txt.sig")
+		}
+		sig, err := s.githubClient.FetchChecksumFile(ctx, assets.signature)
+		if err != nil || !ed25519.Verify(pub, checksumData, sig) {
+			return fmt.Errorf("release signature verification failed")
+		}
 	}
 
 	// Calculate file hash

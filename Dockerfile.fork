@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1.7
+# Build from the same Linux binaries that are packaged for in-panel updates.
+ARG ALPINE_IMAGE=alpine:3.21
+ARG POSTGRES_IMAGE=postgres:18-alpine
+FROM ${POSTGRES_IMAGE} AS pg-client
+FROM ${ALPINE_IMAGE}
+ARG TARGETARCH
+ARG VERSION
+ARG COMMIT
+LABEL org.opencontainers.image.source="https://github.com/Drsakura/sub2api" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}"
+
+RUN apk add --no-cache ca-certificates tzdata su-exec libpq zstd-libs lz4-libs krb5-libs libldap libedit \
+    && addgroup -g 1000 sub2api \
+    && adduser -u 1000 -G sub2api -s /bin/sh -D sub2api \
+    && mkdir -p /app/data /app/runtime \
+    && chown sub2api:sub2api /app/data /app/runtime
+COPY --from=pg-client /usr/local/bin/pg_dump /usr/local/bin/pg_dump
+COPY --from=pg-client /usr/local/bin/psql /usr/local/bin/psql
+COPY --from=pg-client /usr/local/lib/libpq.so.5* /usr/local/lib/
+
+WORKDIR /app
+COPY --chmod=0555 dist/linux_${TARGETARCH}/sub2api /app/sub2api
+COPY --chown=sub2api:sub2api backend/resources /app/resources
+COPY --chmod=0555 deploy/docker-entrypoint.sh deploy/fork-runtime.sh /app/
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD wget -q -T 5 -O /dev/null http://localhost:${SERVER_PORT:-8080}/health || exit 1
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["/app/sub2api"]

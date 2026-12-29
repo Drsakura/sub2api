@@ -1,0 +1,190 @@
+name: Fork Linux release
+
+on:
+  push:
+    branches: [dev]
+    tags: ['v*']
+  workflow_dispatch: # Always a dry run, even when started on a tag.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  frontend:
+    if: github.repository == 'Drsakura/sub2api' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Resolve fork version (do not rewrite upstream VERSION)
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=0.0.0-dev.${GITHUB_RUN_NUMBER}
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - working-directory: frontend
+        run: pnpm install --frozen-lockfile && pnpm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fork-web
+          path: backend/internal/web/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    needs: frontend
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.frontend.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: fork-web
+          path: backend/internal/web/dist/
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Test and build the embedded application once per architecture
+        run: |
+          set -euo pipefail
+          [[ $(go env GOARCH) == "$ARCH" ]]
+          sh deploy/tests/docker-fork-runtime-test.sh
+          SUB2API_FORK_TAG="v$VERSION" POSTGRES_PASSWORD=test docker compose -f deploy/docker-compose.local.yml -f deploy/docker-compose.fork.yml config -q
+          go -C backend test -tags unit ./internal/service ./internal/managedbridge ./internal/handler/admin ./internal/server ./internal/server/routes ./internal/repository -run '^Test(UpdateService|ForkUpdate|Managed|Accio|WorkBuddy|GitHubRelease)'
+          flags="-s -w -X main.Version=$VERSION -X main.BuildType=release -X main.Commit=$GITHUB_SHA -X main.Date=$(date -u +%FT%TZ)"
+          mkdir -p "dist/linux_$ARCH"
+          CGO_ENABLED=0 go -C backend build -trimpath -tags embed -ldflags "$flags" -o "../dist/linux_$ARCH/sub2api" ./cmd/server
+          tar -C "dist/linux_$ARCH" -czf "sub2api_${VERSION}_linux_${ARCH}.tar.gz" sub2api
+      - name: Smoke-test the native container with a fresh runtime volume
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile.fork --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" -t fork-test .
+          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime fork-test -version 2>&1 | grep -F "Sub2API $VERSION (commit: $GITHUB_SHA,"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fork-linux-${{ matrix.arch }}
+          path: sub2api_*_linux_${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.repository == 'Drsakura/sub2api' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    needs: [frontend, linux]
+    runs-on: ubuntu-24.04
+    concurrency: fork-publish
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.frontend.outputs.version }}
+      IMAGE: ghcr.io/drsakura/sub2api
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Accept new numeric tags on the current main commit only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME == "v$VERSION" ]]
+          [[ $(git rev-parse HEAD) == "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" ]]
+          [[ $(git rev-parse HEAD) == "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" ]]
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.prerelease == false) | .tag_name')
+          while read -r tag; do
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            if [[ $tag == "$GITHUB_REF_NAME" ]] || ! printf '%s\n' "$tag" "$GITHUB_REF_NAME" | sort -VC; then
+              echo "::error::Version must exceed $tag"; exit 1
+            fi
+          done <<< "$releases"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fork-linux-*
+          merge-multiple: true
+          path: assets
+      - name: Verify archives and restore the exact binaries for Buildx
+        run: |
+          set -euo pipefail
+          cd assets
+          for arch in amd64 arm64; do
+            archive="sub2api_${VERSION}_linux_${arch}.tar.gz"
+            [[ $(tar -tzf "$archive") == sub2api ]]
+            mkdir -p "../dist/linux_$arch"
+            tar -xOzf "$archive" sub2api > "../dist/linux_$arch/sub2api"
+            test -s "../dist/linux_$arch/sub2api"
+            chmod 755 "../dist/linux_$arch/sub2api"
+            sha256sum "$archive" >> checksums.txt
+          done
+          sha256sum -c checksums.txt
+      - name: Sign the exact manifest bytes without writing the private key to disk
+        working-directory: assets
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY_PEM }}
+        shell: node {0}
+        run: |
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          if (!process.env.SIGNING_KEY) {
+            console.log('::warning::No UPDATE_SIGNING_KEY_PEM configured: SHA-256 only. Clients enforcing Ed25519 will refuse this release.');
+          } else {
+            const key = crypto.createPrivateKey(process.env.SIGNING_KEY);
+            if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected Ed25519 signing key');
+            const manifest = fs.readFileSync('checksums.txt');
+            fs.writeFileSync('checksums.txt.sig', crypto.sign(null, manifest, key), {flag: 'wx'});
+          }
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the multi-architecture image to this fork only
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.fork \
+            --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" \
+            --tag "$IMAGE:$GITHUB_REF_NAME" --push .
+      - name: Publish the verified release and advance latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(assets/sub2api_"${VERSION}"_linux_{amd64,arm64}.tar.gz assets/checksums.txt)
+          if [[ -f assets/checksums.txt.sig ]]; then files+=(assets/checksums.txt.sig); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Sub2API Fork $GITHUB_REF_NAME" --generate-notes --notes "Docker: $IMAGE:$GITHUB_REF_NAME" "${files[@]}"
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$GITHUB_REF_NAME"

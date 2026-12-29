@@ -77,6 +77,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-platform_type" :row="row" />
         <slot name="cell-status" :row="row" />
         <slot name="cell-schedulable" :row="row" />
         <slot name="cell-groups" :row="row" />
@@ -189,6 +190,16 @@ describe('admin AccountsView lite account list', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it.each([['accio', 'Accio Team'], ['workbuddy', 'WorkBuddy']])('shows the %s label without offering upstream sync', async (provider, label) => {
+    const managed = { ...listRow, type: 'apikey', extra: { managed_provider: provider } }
+    listAccounts.mockResolvedValue({ items: [managed], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain(`${label} · OAuth`)
+    expect(wrapper.find('button[title="admin.accounts.upstreamBilling.saveGroup"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it.each([

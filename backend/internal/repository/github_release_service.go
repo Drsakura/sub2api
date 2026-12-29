@@ -242,5 +242,10 @@ func (c *githubReleaseClient) FetchChecksumFile(ctx context.Context, url string)
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	const limit = 1 << 20 // release manifest or detached signature
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if len(data) > limit {
+		return nil, fmt.Errorf("release manifest exceeds %d bytes", limit)
+	}
+	return data, err
 }

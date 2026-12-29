@@ -49,7 +49,7 @@
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('admin.accounts.accountName') }}</label>
           <UpstreamGroupSyncButton
-            v-if="form.type === 'apikey'"
+            v-if="!managedProvider && form.type === 'apikey'"
             v-model:name="form.name"
             v-model:notes="form.notes"
             :source="upstreamGroupSource"
@@ -66,7 +66,7 @@
           :placeholder="t('admin.accounts.enterAccountName')"
           data-tour="account-form-name"
         />
-        <p v-if="form.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
+        <p v-if="!managedProvider && form.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
           {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
         </p>
       </div>
@@ -82,7 +82,7 @@
       </div>
 
       <!-- Platform Selection - Segmented Control Style -->
-      <div>
+      <fieldset :disabled="submitting" class="min-w-0">
         <label class="input-label">{{ t('admin.accounts.platform') }}</label>
         <div class="mt-2 flex flex-wrap rounded-lg bg-gray-100 p-1 dark:bg-dark-700" data-tour="account-form-platform">
           <button
@@ -100,10 +100,10 @@
           </button>
           <button
             type="button"
-            @click="form.platform = 'openai'"
+            @click="selectOpenAIPlatform"
             :class="[
               'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
-              form.platform === 'openai'
+              form.platform === 'openai' && !managedProvider
                 ? 'bg-white text-green-600 shadow-sm dark:bg-dark-600 dark:text-green-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
             ]"
@@ -291,7 +291,34 @@
             Ollama
           </button>
         </div>
-      </div>
+        <div class="mt-2 flex flex-wrap rounded-lg bg-gray-100 p-1 dark:bg-dark-700" data-testid="platform-row-managed">
+          <button
+            v-for="(label, provider) in managedProviders"
+            :key="provider"
+            type="button"
+            :data-testid="`platform-button-${provider}`"
+            :aria-pressed="managedProvider === provider"
+            class="flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-md px-3 py-2.5 text-sm font-medium transition-all"
+            :class="managedProvider === provider
+              ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
+              : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'"
+            @click="selectManagedProvider(provider)"
+          >
+            <span aria-hidden="true" class="inline-flex h-4 w-4 items-center justify-center rounded text-xs font-bold text-white"
+              :class="provider === 'accio' ? 'bg-orange-500' : 'bg-blue-600'">{{ label[0] }}</span>
+            {{ label }}
+          </button>
+        </div>
+      </fieldset>
+
+      <ManagedProviderAuthorization
+        v-if="managedProvider"
+        :key="managedProvider"
+        v-model:flow="managedFlowId"
+        :provider="managedProvider"
+        :disabled="submitting"
+      />
+      <template v-else>
 
       <!-- Account Type Selection (Anthropic) -->
       <div v-if="form.platform === 'anthropic'">
@@ -3387,6 +3414,7 @@
         :platform="form.platform"
         :type="form.type"
       />
+      </template>
 
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div>
@@ -3463,6 +3491,7 @@
         </p>
       </div>
 
+      <template v-if="!managedProvider">
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
         v-if="form.platform === 'openai'"
@@ -3968,6 +3997,7 @@
       >
         <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" />
       </div>
+      </template>
 
       <div>
         <div class="flex items-center justify-between">
@@ -4101,7 +4131,7 @@
         <button
           type="submit"
           form="create-account-form"
-          :disabled="submitting"
+          :disabled="submitting || (!!managedProvider && !managedFlowId)"
           class="btn btn-primary"
           data-tour="account-form-submit"
         >
@@ -4420,6 +4450,10 @@ import {
   isValidWildcardPattern
 } from '@/composables/useModelWhitelist'
 import { adminAPI } from '@/api/admin'
+import { managedProviderAPI } from '@/api/admin/managedProviders'
+import { managedProviders, type ManagedProvider } from '@/constants/managedProviders'
+import { extractApiErrorMessage } from '@/utils/apiError'
+import ManagedProviderAuthorization from './ManagedProviderAuthorization.vue'
 import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import {
@@ -4706,6 +4740,8 @@ interface TempUnschedRuleForm {
 // State
 const step = ref(1)
 const submitting = ref(false)
+const managedProvider = ref<ManagedProvider | null>(null)
+const managedFlowId = ref('')
 const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
@@ -5449,6 +5485,27 @@ const resolvedLoadFactor = computed(() => resolveOptionalPositiveIntInput(form.l
 const resolvedPriority = computed(() => resolvePositiveIntInput(form.priority, 1))
 const resolvedRateMultiplier = computed(() => resolveNonNegativeNumberInput(form.rate_multiplier, 1))
 
+function selectOpenAIPlatform() {
+  if (managedProvider.value) {
+    managedProvider.value = null
+    accountCategory.value = 'oauth-based'
+  }
+  form.platform = 'openai'
+}
+
+function selectManagedProvider(provider: ManagedProvider) {
+  if (managedProvider.value === provider) return
+  managedProvider.value = provider
+  form.platform = 'openai'
+  accountCategory.value = 'apikey'
+  form.concurrency = 3
+  form.load_factor = null
+  form.group_ids = []
+  apiKeyValue.value = ''
+}
+
+watch(managedProvider, () => { managedFlowId.value = '' }, { flush: 'sync' })
+
 // Helper to check if current type needs OAuth flow
 const isOAuthFlow = computed(() => {
   // Antigravity upstream 类型不需要 OAuth 流程
@@ -5550,6 +5607,7 @@ watch(
 watch(
   () => form.platform,
   (newPlatform) => {
+    if (newPlatform !== 'openai') managedProvider.value = null
     // Reset base URL based on platform
     if (isMultiProtocolApiKeyPlatform(newPlatform)) {
       apiKeyBaseUrl.value = defaultCNBaseUrl(newPlatform, currentOpenCodeOrCNMode(), apiProtocol.value)
@@ -6041,6 +6099,7 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 
 // Methods
 const resetForm = () => {
+  managedProvider.value = null
   step.value = 1
   form.name = ''
   form.notes = ''
@@ -6172,6 +6231,7 @@ const resetForm = () => {
 }
 
 const handleClose = () => {
+  managedProvider.value = null
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
   emit('close')
@@ -6415,6 +6475,38 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (submitting.value) return
+  if (managedProvider.value) {
+    const provider = managedProvider.value
+    const flowId = managedFlowId.value
+    if (!flowId) return
+    if (!form.name.trim()) {
+      appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+    submitting.value = true
+    try {
+      // Explicit allowlist: never send a key, proxy or upstream settings from a previous tab.
+      await managedProviderAPI.complete(provider, flowId, {
+        name: form.name.trim(), notes: form.notes, platform: 'openai', type: 'apikey',
+        extra: { managed_provider: provider },
+        concurrency: resolvedConcurrency.value,
+        load_factor: resolvedLoadFactor.value ?? undefined,
+        priority: resolvedPriority.value,
+        rate_multiplier: resolvedRateMultiplier.value,
+        group_ids: [...form.group_ids], expires_at: form.expires_at,
+        auto_pause_on_expired: autoPauseOnExpired.value
+      })
+      appStore.showSuccess(t('admin.accounts.accountCreated'))
+      emit('created')
+      if (managedFlowId.value === flowId) handleClose()
+    } catch (error) {
+      appStore.showError(extractApiErrorMessage(error, t('admin.accounts.failedToCreate')))
+    } finally {
+      submitting.value = false
+    }
+    return
+  }
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
     if (!isGrokSSOInputMethod.value && !form.name.trim()) {

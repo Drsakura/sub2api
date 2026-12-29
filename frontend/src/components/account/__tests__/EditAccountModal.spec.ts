@@ -338,6 +338,25 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it.each(['accio', 'workbuddy'])('limits %s edits to account and scheduling settings', async provider => {
+    const account = buildAccount()
+    account.extra = { managed_provider: provider }
+    account.group_ids = [9]
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    expect(wrapper.find('input[placeholder="https://api.openai.com"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="upstream-billing-rate-sync"]').exists()).toBe(false)
+    await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Updated')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]).toEqual({
+      name: 'Updated', notes: '', group_ids: [9], auto_pause_on_expired: false, expires_at: 0,
+      concurrency: 1, priority: 1, status: 'active', load_factor: 0, rate_multiplier: 1,
+    })
+    wrapper.unmount()
+  })
+
   it('uses the saved connection until the administrator changes the upstream', async () => {
     const account = buildAccount()
     account.notes = 'local notes'

@@ -274,6 +274,7 @@ func TestUpdateServiceExtractBinarySupportsTarGzAndZip(t *testing.T) {
 }
 
 func TestUpdateServicePerformUpdateRejectsUnverifiedBinaryAndPreservesCurrent(t *testing.T) {
+	t.Setenv("UPDATE_ED25519_PUBLIC_KEY", "")
 	dir := t.TempDir()
 	exePath := filepath.Join(dir, "sub2api")
 	originalBytes := []byte("original-valid-binary")
@@ -290,8 +291,8 @@ func TestUpdateServicePerformUpdateRejectsUnverifiedBinaryAndPreservesCurrent(t 
 			release: &GitHubRelease{
 				TagName: "v0.2.0",
 				Assets: []GitHubAsset{
-					{Name: archiveName, BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/" + archiveName},
-					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/checksums.txt"},
+					{Name: archiveName, BrowserDownloadURL: "https://github.com/Drsakura/sub2api/releases/download/v0.2.0/" + archiveName},
+					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Drsakura/sub2api/releases/download/v0.2.0/checksums.txt"},
 				},
 			},
 		},
@@ -312,6 +313,7 @@ func TestUpdateServicePerformUpdateRejectsUnverifiedBinaryAndPreservesCurrent(t 
 }
 
 func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *testing.T) {
+	t.Setenv("UPDATE_ED25519_PUBLIC_KEY", "")
 	selfExe, err := os.Executable()
 	require.NoError(t, err)
 	validExeBytes, err := os.ReadFile(selfExe)
@@ -331,8 +333,8 @@ func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *t
 			release: &GitHubRelease{
 				TagName: "v0.2.0",
 				Assets: []GitHubAsset{
-					{Name: archiveName, BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/" + archiveName},
-					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/checksums.txt"},
+					{Name: archiveName, BrowserDownloadURL: "https://github.com/Drsakura/sub2api/releases/download/v0.2.0/" + archiveName},
+					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Drsakura/sub2api/releases/download/v0.2.0/checksums.txt"},
 				},
 			},
 		},
