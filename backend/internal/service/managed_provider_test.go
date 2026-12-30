@@ -73,3 +73,15 @@ func TestManagedProviderCreatePoolOnce(t *testing.T) {
 	require.ErrorContains(t, err, "WORKBUDDY_POOL_ALREADY_BOUND")
 	require.Len(t, repo.rows, 1)
 }
+
+func TestManagedProviderDirectDuplicate(t *testing.T) {
+	repo := &managedPoolRepo{}
+	s := &adminServiceImpl{accountRepo: repo, accountDuplicateRepo: repo}
+	input := &CreateAccountInput{Name: "test", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, ManagedProvider: "workbuddy", Extra: ManagedProviderExtra("workbuddy"), Credentials: map[string]any{"base_url": "http://bridge/v1", "api_key": "first", "managed_identity": "same-user"}, GroupIDs: []int64{9}, SkipMixedChannelCheck: true}
+	_, err := s.CreateAccount(context.Background(), input)
+	require.NoError(t, err)
+	input.Credentials = map[string]any{"base_url": "http://bridge/v1", "api_key": "second", "managed_identity": "same-user"}
+	_, err = s.CreateAccount(context.Background(), input)
+	require.ErrorContains(t, err, "WORKBUDDY_ALREADY_BOUND")
+	require.Len(t, repo.rows, 1)
+}

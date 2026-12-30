@@ -61,6 +61,7 @@ func managedTestHandler(t *testing.T, bridge string, svc service.AdminService) (
 		}
 		c.Next()
 	})
+	r.GET("/:provider/configuration", h.ManagedProviderConfiguration)
 	r.POST("/:provider/start", h.ManagedProviderStart)
 	r.GET("/:provider/status/:flow_id", h.ManagedProviderStatus)
 	r.POST("/:provider/complete", h.ManagedProviderComplete)
@@ -212,4 +213,52 @@ func TestManagedProviderGuardrails(t *testing.T) {
 	managedCall(t, r, "mine", "/accio/status/expired", "", 404)
 	t.Setenv("SUB2API_MANAGED_ACCIO_ADMIN_KEY", "")
 	managedCall(t, r, "mine", "/accio/start", "{}", 503)
+}
+
+func TestManagedSetupOrigin(t *testing.T) {
+	h := &AccountHandler{cfg: &config.Config{}}
+	check := func(origin, host string) string {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		c.Request.Host = host
+		c.Request.Header.Set("Origin", origin)
+		c.Request.Header.Set("X-Forwarded-Host", "other.example.org")
+		return h.managedSetupOrigin(c)
+	}
+	const site = "https://gateway.example.org:9443"
+	require.Equal(t, site, check(site, "gateway.example.org:9443"))
+	for _, origin := range []string{"", "null", "https://other.example.org", "http://gateway.example.org:9443", site + "?", site + "/admin", site + "#", "https://other@gateway.example.org:9443"} {
+		require.Empty(t, check(origin, "gateway.example.org:9443"))
+	}
+	h.cfg.Server.FrontendURL = site
+	require.Equal(t, site, check(site, "internal:8080"))
+	require.Empty(t, check("https://other.example.org", "other.example.org"))
+	h.cfg.Server.FrontendURLAllowlist = []string{"https://alias.example.org"}
+	require.Equal(t, "https://alias.example.org", check("https://alias.example.org", "internal:8080"))
+}
+
+func TestManagedProviderConfiguration(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer srv.Close()
+	_, r := managedTestHandler(t, srv.URL, nil)
+	managedCall(t, r, "api-key", "/accio/configuration", "", 403)
+	for _, name := range []string{"accio", "workbuddy"} {
+		path := "/" + name + "/configuration"
+		require.Empty(t, managedCall(t, r, "mine", path, "", 200)["issues"])
+		prefix := "SUB2API_MANAGED_" + strings.ToUpper(name) + "_"
+		t.Setenv(prefix+"URL", "")
+		t.Setenv(prefix+"ADMIN_KEY", "")
+		t.Setenv(prefix+"CLIENT_ID", "")
+		t.Setenv(prefix+"ALLOW_PANEL_LOGIN", "false")
+		issues := managedCall(t, r, "mine", path, "", 200)["issues"]
+		require.Contains(t, issues, prefix+"URL")
+		require.Contains(t, issues, prefix+"ADMIN_KEY")
+		if name == "accio" {
+			require.Contains(t, issues, prefix+"CLIENT_ID")
+		} else {
+			require.Contains(t, issues, prefix+"ALLOW_PANEL_LOGIN")
+		}
+	}
+	require.Zero(t, calls.Load())
 }

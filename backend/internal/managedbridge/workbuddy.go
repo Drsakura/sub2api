@@ -42,14 +42,27 @@ type wbFlow struct {
 	expires time.Time
 }
 
-// NewWorkBuddy expects a trusted, server-configured panel origin (not /v1).
-// The caller must opt in to the panel's login side effects before enabling it:
-// the panel can revive an account, check in, or activate a global trial.
-func NewWorkBuddy(baseURL, panelKey, realm string) (Provider, error) {
+func ValidWorkBuddyOrigin(raw string) bool {
+	_, ok := parseWorkBuddyOrigin(raw)
+	return ok
+}
+
+func parseWorkBuddyOrigin(baseURL string) (*url.URL, bool) {
 	u, err := url.Parse(baseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
 		(u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.Contains(baseURL, "#") {
+		return nil, false
+	}
+	return u, true
+}
+
+// NewWorkBuddy expects a trusted, server-configured panel origin (not /v1).
+// The caller must opt in to the panel's login side effects before enabling it:
+// the panel can revive an account, check in, or activate a global trial.
+func NewWorkBuddy(baseURL, panelKey, realm string) (Provider, error) {
+	u, ok := parseWorkBuddyOrigin(baseURL)
+	if !ok {
 		return nil, errors.New("workbuddy: expected a panel origin")
 	}
 	if strings.TrimSpace(panelKey) == "" || strings.ContainsAny(panelKey, " \t\r\n") || (realm != "cn" && realm != "global") {
@@ -259,6 +272,10 @@ func (w *workBuddy) Forward(ctx context.Context, key, path string, body []byte) 
 	if err != nil {
 		return nil, err
 	}
+	return workBuddyResponse(res, chat), nil
+}
+
+func workBuddyResponse(res *http.Response, chat bool) *http.Response {
 	// Return a fresh response so a caller cannot access the original request,
 	// headers, redirects, trailers or underlying contextual OAuth details.
 	out := &http.Response{StatusCode: res.StatusCode, Header: make(http.Header), ContentLength: -1}
@@ -276,5 +293,5 @@ func (w *workBuddy) Forward(ctx context.Context, key, path string, body []byte) 
 		out.Body = res.Body
 	}
 	out.Status = fmt.Sprintf("%d %s", out.StatusCode, http.StatusText(out.StatusCode))
-	return out, nil
+	return out
 }

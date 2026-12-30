@@ -20,7 +20,7 @@ func TestManagedProviderRoutesRequireAdmin(t *testing.T) {
 	h := &handler.Handlers{Admin: &handler.AdminHandlers{}}
 	RegisterAdminRoutes(r.Group("/api/v1"), h, deny, next, next, nil, nil)
 	for _, endpoint := range []struct{ method, path string }{
-		{"POST", "accio/start"}, {"GET", "workbuddy/status/abc"}, {"POST", "accio/complete"},
+		{"POST", "accio/configuration"}, {"POST", "accio/team"}, {"GET", "accio/configuration"}, {"POST", "accio/start"}, {"GET", "workbuddy/status/abc"}, {"POST", "accio/complete"},
 	} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(endpoint.method, "/api/v1/admin/managed-providers/"+endpoint.path, nil))

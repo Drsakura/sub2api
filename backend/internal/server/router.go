@@ -121,6 +121,9 @@ func registerRoutes(
 	// API v1
 	v1 := r.Group("/api/v1")
 	registerManagedBridges(v1)
+	if h != nil && h.Admin != nil {
+		registerLocalProviders(v1, h.Admin.Account, cfg)
+	}
 
 	// 面板 API 限流器：认证接口按用户 ID、公开接口按安全客户端 IP，
 	// 防止高频刷管理面接口打爆数据库（阈值可在系统设置中调整）。

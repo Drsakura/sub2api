@@ -14,7 +14,38 @@ import (
 
 // Only the account database has the random 256-bit binding key. On disk the
 // grant is encrypted and scoped to the exact client, callback and team.
-func (a *Accio) vault(key string) (string, cipher.AEAD, []byte, error) {
+type grantStore[T any] struct {
+	dir     string
+	aad     []byte
+	valid   func(*T) bool
+	expires func(*T) int64
+	refresh func(context.Context, *T) (*T, error)
+}
+
+func (a *Accio) store() grantStore[accioGrant] {
+	return grantStore[accioGrant]{dir: a.dir, aad: []byte("accio:v1\x00" + a.clientID + "\x00" + a.callback + "\x00" + a.team),
+		valid: func(g *accioGrant) bool {
+			return ValidAccioTeam(g.Team) && (a.team == "" || g.Team == a.team) && len(g.Models) > 0
+		},
+		expires: func(g *accioGrant) int64 { return g.Expiry },
+		refresh: func(ctx context.Context, g *accioGrant) (*accioGrant, error) {
+			next, err := a.token(ctx, "/api/auth/refresh_token", map[string]string{"accessToken": g.Access, "refreshToken": g.Refresh})
+			if err != nil {
+				return nil, errAccio
+			}
+			next.Team = g.Team
+			next.Models = g.Models
+			return next, nil
+		},
+	}
+}
+func (a *Accio) vault(key string) (string, cipher.AEAD, []byte, error) { return a.store().vault(key) }
+func (a *Accio) save(key string, g *accioGrant) error                  { return a.store().save(key, g) }
+func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
+	return a.store().load(ctx, key)
+}
+
+func (s grantStore[T]) vault(key string) (string, cipher.AEAD, []byte, error) {
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(key)
 	if err != nil || len(raw) != 32 || len(key) != 43 {
 		return "", nil, nil, errAccio
@@ -28,22 +59,22 @@ func (a *Accio) vault(key string) (string, cipher.AEAD, []byte, error) {
 		return "", nil, nil, err
 	}
 	file := fmt.Sprintf("%x.enc", sha256.Sum256(raw))
-	return file, gcm, []byte("accio:v1\x00" + a.clientID + "\x00" + a.callback + "\x00" + a.team), nil
+	return file, gcm, s.aad, nil
 }
 
-func (a *Accio) save(key string, g *accioGrant) error {
-	path, box, aad, err := a.vault(key)
+func (s grantStore[T]) save(key string, g *T) error {
+	path, box, aad, err := s.vault(key)
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(a.dir, 0700); err != nil {
+	if err = os.MkdirAll(s.dir, 0700); err != nil {
 		return err
 	}
 	data, err := json.Marshal(g)
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(a.dir)
+	root, err := os.OpenRoot(s.dir)
 	if err != nil {
 		return err
 	}
@@ -70,9 +101,9 @@ func (a *Accio) save(key string, g *accioGrant) error {
 	return root.Rename(tmp, path)
 }
 
-// RemoveAccioGrant removes only the grant addressed by a binding key.
+// RemoveManagedGrant removes only the grant addressed by a binding key.
 // Share the refresh lock so an in-flight refresh cannot recreate it.
-func RemoveAccioGrant(dir, key string) error {
+func RemoveManagedGrant(dir, key string) error {
 	path, _, _, err := (&Accio{}).vault(key)
 	if err != nil {
 		return err
@@ -99,12 +130,12 @@ func RemoveAccioGrant(dir, key string) error {
 	return err
 }
 
-func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
-	path, box, aad, err := a.vault(key)
+func (s grantStore[T]) load(ctx context.Context, key string) (*T, error) {
+	path, box, aad, err := s.vault(key)
 	if err != nil {
 		return nil, err
 	}
-	root, err := os.OpenRoot(a.dir)
+	root, err := os.OpenRoot(s.dir)
 	if err != nil {
 		return nil, errAccio
 	}
@@ -120,11 +151,11 @@ func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 		if err != nil {
 			return nil, errAccio
 		}
-		var g accioGrant
-		if json.Unmarshal(raw, &g) != nil || g.Team != a.team || len(g.Models) == 0 {
+		var g T
+		if json.Unmarshal(raw, &g) != nil || !s.valid(&g) {
 			return nil, errAccio
 		}
-		if g.Expiry > time.Now().Unix()+90 {
+		if s.expires(&g) > time.Now().Unix()+90 {
 			return &g, nil
 		}
 		lock := path + ".refresh"
@@ -154,12 +185,11 @@ func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 			continue
 		}
 		defer func() { _ = root.Remove(lock) }()
-		next, err := a.token(context.WithoutCancel(ctx), "/api/auth/refresh_token", map[string]string{"accessToken": g.Access, "refreshToken": g.Refresh})
+		next, err := s.refresh(context.WithoutCancel(ctx), &g)
 		if err != nil {
 			return nil, errAccio
 		}
-		next.Models = g.Models
-		if err = a.save(key, next); err != nil {
+		if err = s.save(key, next); err != nil {
 			return nil, errAccio
 		}
 		return next, nil

@@ -21,19 +21,25 @@ const managedProviderKey = "managed_provider"
 var workBuddyCreateMu sync.Mutex
 
 func (s *adminServiceImpl) managedKeyInUse(ctx context.Context, provider, key string) (bool, error) {
+	return s.managedCredentialInUse(ctx, provider, "api_key", key)
+}
+func (s *adminServiceImpl) managedCredentialInUse(ctx context.Context, provider, field, key string) (bool, error) {
 	accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformOpenAI, AccountTypeAPIKey, "", "", 0, "")
 	if err != nil {
 		return false, err
 	}
 	for i := range accounts {
-		if accounts[i].Extra[managedProviderKey] == provider && accounts[i].GetCredential("api_key") == key {
+		if accounts[i].Extra[managedProviderKey] == provider && accounts[i].GetCredential(field) == key {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func localAccioBinding(a *Account) string {
+func localGrantBinding(a *Account) string {
+	if a != nil && a.Extra[managedProviderKey] == "workbuddy" && strings.HasSuffix(a.GetCredential("base_url"), "/api/v1/internal/managed/workbuddy/v1") && strings.HasPrefix(a.GetCredential("api_key"), "wbd_") {
+		return a.GetCredential("api_key")
+	}
 	if a == nil || a.Extra[managedProviderKey] != "accio" || !strings.HasSuffix(a.GetCredential("base_url"), "/api/v1/internal/managed/accio/v1") {
 		return ""
 	}
@@ -48,7 +54,11 @@ func (s *adminServiceImpl) scheduleGrantCleanup(key string, delay time.Duration)
 	time.AfterFunc(delay, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		used, err := s.managedKeyInUse(ctx, "accio", key)
+		provider, raw := "accio", key
+		if strings.HasPrefix(key, "wbd_") && len(key) == 47 {
+			provider, raw = "workbuddy", key[4:]
+		}
+		used, err := s.managedKeyInUse(ctx, provider, key)
 		if used {
 			return
 		}
@@ -57,10 +67,10 @@ func (s *adminServiceImpl) scheduleGrantCleanup(key string, delay time.Duration)
 			if dir == "" {
 				dir = "/app/data"
 			}
-			err = managedbridge.RemoveAccioGrant(filepath.Join(dir, "managed-accio"), key)
+			err = managedbridge.RemoveManagedGrant(filepath.Join(dir, "managed-"+provider), raw)
 		}
 		if err != nil {
-			slog.Warn("Accio grant cleanup skipped; check account database and grant locks")
+			slog.Warn("Managed grant cleanup skipped; check account database and grant locks")
 		}
 	})
 }
@@ -129,7 +139,28 @@ func guardManagedProviderUpdate(account *Account, input *UpdateAccountInput) err
 		// Native updates replace all non-secret fields, so restore the pinned
 		// bridge base URL rather than letting an omitted URL select OpenAI.
 		input.Credentials["base_url"] = account.GetCredential("base_url")
+		if id := account.GetCredential("managed_identity"); id != "" {
+			input.Credentials["managed_identity"] = id
+		}
 		input.Credentials[openAIEndpointCapabilitiesCredentialKey] = []string{string(OpenAIEndpointCapabilityChatCompletions)}
 	}
 	return nil
+}
+
+func hasLocalManagedSetup() bool {
+	dir := os.Getenv("DATA_DIR")
+	if dir == "" {
+		dir = "/app/data"
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	for _, provider := range []string{"accio", "workbuddy"} {
+		if _, err := root.Stat("managed-" + provider + "-settings.enc"); err == nil {
+			return true
+		}
+	}
+	return false
 }

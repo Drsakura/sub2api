@@ -583,8 +583,8 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, err
 	}
 	var persisted bool
-	if input.ManagedProvider == "accio" {
-		key := localAccioBinding(&Account{Extra: input.Extra, Credentials: input.Credentials})
+	if input.ManagedProvider == "accio" || input.ManagedProvider == "workbuddy" {
+		key := localGrantBinding(&Account{Extra: input.Extra, Credentials: input.Credentials})
 		defer func() {
 			if !persisted {
 				s.scheduleGrantCleanup(key, 16*time.Minute)
@@ -662,11 +662,18 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if input.ManagedProvider == "workbuddy" {
 		workBuddyCreateMu.Lock()
 		defer workBuddyCreateMu.Unlock()
-		used, err := s.managedKeyInUse(ctx, "workbuddy", account.GetCredential("api_key"))
+		field := "api_key"
+		if account.GetCredential("managed_identity") != "" {
+			field = "managed_identity"
+		}
+		used, err := s.managedCredentialInUse(ctx, "workbuddy", field, account.GetCredential(field))
 		if err != nil {
 			return nil, err
 		}
 		if used {
+			if field == "managed_identity" {
+				return nil, infraerrors.Conflict("WORKBUDDY_ALREADY_BOUND", "此 WorkBuddy 账号已绑定，请使用已有账号")
+			}
 			return nil, infraerrors.Conflict("WORKBUDDY_POOL_ALREADY_BOUND", "该 WorkBuddy 账号池已绑定，请使用已有账号")
 		}
 	}
@@ -1640,12 +1647,12 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 
 func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
 	var grantKey string
-	if os.Getenv("SUB2API_MANAGED_ACCIO_URL") != "" {
+	if os.Getenv("SUB2API_MANAGED_ACCIO_URL") != "" || hasLocalManagedSetup() {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
 			return err
 		}
-		grantKey = localAccioBinding(account)
+		grantKey = localGrantBinding(account)
 	}
 	// 级联删除 spark 影子账号（先删影子，再删母账号）
 	shadows, err := s.accountRepo.ListShadowsByParent(ctx, id)

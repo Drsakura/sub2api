@@ -4073,6 +4073,10 @@
         </div>
 
         <!-- Group Selection - 仅标准模式显示 -->
+        <p v-if="managedProvider && !groups.some(g => g.platform === 'openai' || g.platform === 'composite')" class="mb-2 text-sm text-amber-700 dark:text-amber-300">
+          {{ t('admin.accounts.managed.noGroup') }}
+          <a href="/admin/groups" target="_blank" rel="noopener noreferrer" class="underline">{{ t('admin.accounts.managed.manageGroups') }}</a>
+        </p>
         <GroupSelector
           v-model="form.group_ids"
           :groups="groups"

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,4 +108,67 @@ func TestManagedWorkBuddyRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
 	require.Contains(t, string(data), "fixture-ok")
+}
+
+func TestManagedFirstRun(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
+	for _, field := range []string{"CLIENT_ID", "REGION", "CALLBACK", "TEAM_ID"} {
+		t.Setenv("SUB2API_MANAGED_ACCIO_"+field, "")
+	}
+	t.Setenv("SUB2API_MANAGED_ACCIO_URL", "")
+	t.Setenv("SUB2API_MANAGED_WORKBUDDY_URL", "")
+	engine := gin.New()
+	server := httptest.NewUnstartedServer(engine)
+	defer server.Close()
+	cfg := &config.Config{}
+	cfg.JWT.Secret = strings.Repeat("s", 32)
+	cfg.Server.Port = server.Listener.Addr().(*net.TCPAddr).Port
+	cfg.Security.URLAllowlist.AllowPrivateHosts = true
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	h := admin.ProvideAccountHandler(cfg, new(managedAccountSink), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	v1 := engine.Group("/api/v1")
+	registerManagedBridges(v1)
+	registerLocalProviders(v1, h, cfg)
+	engine.Use(func(c *gin.Context) {
+		c.Set("auth_method", "jwt")
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1})
+		c.Next()
+	})
+	engine.GET("/:provider/configuration", h.ManagedProviderConfiguration)
+	engine.POST("/:provider/configuration", h.ConfigureManagedProvider)
+	engine.POST("/:provider/start", h.ManagedProviderStart)
+	server.Start()
+	call := func(method, path, body string, code int) string {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = "gateway.example.org"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://gateway.example.org")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Equal(t, code, w.Code, w.Body.String())
+		return w.Body.String()
+	}
+	require.Contains(t, call("GET", "/accio/configuration", "", 200), `"setup":true`)
+	call("POST", "/accio/configuration", `{"region":"cn","client_id":"public","callback":"https://other.example.org/api/v1/managed-providers/accio/callback"}`, 400)
+	call("POST", "/accio/configuration", `{"region":"cn","client_id":"public","callback":"https://gateway.example.org/api/v1/managed-providers/accio/callback"}`, 200)
+	require.Contains(t, call("POST", "/accio/start", "{}", 200), "www.accio-ai.com/login")
+	t.Setenv("SUB2API_MANAGED_ACCIO_CLIENT_ID", "server-client")
+	t.Setenv("SUB2API_MANAGED_ACCIO_REGION", "global")
+	info := call("GET", "/accio/configuration", "", 200)
+	require.NotContains(t, info, "server-client")
+	require.Contains(t, info, `"client_id_configured":true`)
+	require.Contains(t, info, `"region":"global"`)
+	call("POST", "/accio/configuration", `{"client_id":"other"}`, 400)
+	call("POST", "/accio/configuration", `{"team_id":"unauthorized"}`, 400)
+	call("POST", "/accio/configuration", `{"callback":"https://other.example.org/api/v1/managed-providers/accio/callback"}`, 400)
+	call("POST", "/accio/configuration", `{}`, 200)
+	start := call("POST", "/accio/start", "{}", 200)
+	require.Contains(t, start, "zh.accio.com/login")
+	require.Contains(t, start, "client_id=server-client")
+	require.Contains(t, start, "return_url=https%3A%2F%2Fgateway.example.org%2Fapi%2Fv1%2Fmanaged-providers%2Faccio%2Fcallback")
+	call("POST", "/workbuddy/configuration", `{"region":"cn","panel_url":"http://wb2api:7863","api_key":"private-panel-key"}`, 400)
+	call("POST", "/workbuddy/configuration", `{"region":"cn","panel_url":"http://wb2api:7863","api_key":"private-panel-key","consent":true}`, 200)
+	meta := call("GET", "/workbuddy/configuration", "", 200)
+	require.NotContains(t, meta, "private-panel-key")
+	require.NotContains(t, meta, "wb2api")
 }

@@ -36,6 +36,7 @@ type Accio struct {
 }
 
 type accioGrant struct {
+	choices []string
 	Access  string            `json:"accessToken"`
 	Refresh string            `json:"refreshToken"`
 	Expiry  int64             `json:"expiresAt"`
@@ -51,9 +52,24 @@ type accioFlow struct {
 	binding         Binding
 }
 
-func NewAccio(clientID, callback, team, region, dir string) (*Accio, error) {
+var accioTeamPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,80}$")
+
+func ValidAccioTeam(team string) bool { return accioTeamPattern.MatchString(team) }
+
+func ValidAccioClientID(id string) bool {
+	return id != "" && len(id) <= 256 && !strings.ContainsAny(id, " \t\n\r\x00")
+}
+
+func ValidAccioCallback(callback string) bool {
 	u, err := url.Parse(callback)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.EscapedPath() != AccioCallbackPath || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.TrimSpace(clientID) == "" || dir == "" || !regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`).MatchString(team) {
+	return err == nil && len(callback) <= 2048 && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && callback == "https://"+u.Host+AccioCallbackPath
+}
+
+func NewAccio(clientID, callback, team, region, dir string) (*Accio, error) {
+	return newAccio(clientID, callback, team, region, dir, false)
+}
+func newAccio(clientID, callback, team, region, dir string, discover bool) (*Accio, error) {
+	if !ValidAccioCallback(callback) || !ValidAccioClientID(clientID) || dir == "" || (!ValidAccioTeam(team) && (team != "" || !discover)) {
 		return nil, errAccio
 	}
 	login := map[string]string{"cn": "https://www.accio-ai.com/login", "global": "https://zh.accio.com/login"}[region]
@@ -159,18 +175,33 @@ func (a *Accio) authorize(ctx context.Context, code, verifier string) (*accioGra
 		Status string
 	}
 	var teams []team
-	if a.query(ctx, "/api/team/queryUserTeams", "", map[string]string{"accessToken": g.Access}, &teams) != nil || !slices.ContainsFunc(teams, func(t team) bool {
-		return t.Status == "ACTIVE" && strings.Trim(string(t.TeamID), `"`) == a.team && string(t.TeamID) != "null"
-	}) {
+	if a.query(ctx, "/api/team/queryUserTeams", "", map[string]string{"accessToken": g.Access}, &teams) != nil {
 		return nil, errAccio
 	}
+	for _, t := range teams {
+		id := strings.Trim(string(t.TeamID), `"`)
+		if t.Status == "ACTIVE" && id != "null" && ValidAccioTeam(id) && (a.team == "" || a.team == id) && !slices.Contains(g.choices, id) {
+			g.choices = append(g.choices, id)
+		}
+	}
+	if len(g.choices) == 0 {
+		return nil, errAccio
+	}
+	if len(g.choices) > 1 {
+		return g, nil
+	}
+	g.Team = g.choices[0]
+	return a.catalog(ctx, g)
+}
+
+func (a *Accio) catalog(ctx context.Context, g *accioGrant) (*accioGrant, error) {
 	var catalog []struct {
 		ModelList []struct {
 			ModelCode, ModelDisplayName string
 			Visible                     bool
 		}
 	}
-	if a.query(ctx, "/api/llm/config/v2", a.team, map[string]string{"token": g.Access}, &catalog) != nil {
+	if a.query(ctx, "/api/llm/config/v2", g.Team, map[string]string{"token": g.Access}, &catalog) != nil {
 		return nil, errAccio
 	}
 	g.Models = map[string]string{}
@@ -240,8 +271,44 @@ func (a *Accio) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.grant = g
-	f.status = Status{State: "ready", Label: "Accio Team · " + a.team}
+	if g.Team == "" {
+		f.status = Status{State: "select_team", Teams: g.choices}
+		_, _ = io.WriteString(w, "请返回 Sub2API 选择已授权的团队。")
+		return
+	}
+	f.status = readyStatus(g)
 	_, _ = io.WriteString(w, "团队授权成功，请返回 Sub2API 确认添加账号。")
+}
+
+func readyStatus(g *accioGrant) Status {
+	s := Status{State: "ready", Label: "Accio Team · " + g.Team}
+	for id := range g.Models {
+		s.Models = append(s.Models, id)
+	}
+	slices.Sort(s.Models)
+	return s
+}
+func (a *Accio) selectTeam(ctx context.Context, id, team string) error {
+	a.mu.Lock()
+	f := a.flows[id]
+	if f == nil || f.status.State != "select_team" || !time.Now().Before(f.deadline) || !slices.Contains(f.status.Teams, team) {
+		a.mu.Unlock()
+		return errAccio
+	}
+	g := *f.grant
+	a.mu.Unlock()
+	g.Team = team
+	if _, err := a.catalog(ctx, &g); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if f.status.State != "select_team" || !time.Now().Before(f.deadline) {
+		return errAccio
+	}
+	f.grant = &g
+	f.status = readyStatus(&g)
+	return nil
 }
 
 func (a *Accio) Poll(_ context.Context, id string) (Status, error) {
@@ -296,13 +363,13 @@ func (a *Accio) Forward(ctx context.Context, key, path string, body []byte) (*ht
 	if path != "/v1/chat/completions" || json.Unmarshal(body, &input) != nil || g.Models[input.Model] == "" {
 		return nil, errAccio
 	}
-	payload, err := accioRequest(body, g.Models[input.Model], a.team)
+	payload, err := accioRequest(body, g.Models[input.Model], g.Team)
 	if err != nil {
 		return nil, errAccio
 	}
 	payload["token"] = g.Access
-	payload["team_id"] = a.team
-	res, err := a.post(ctx, "/api/adk/llm/generateContent", a.team, payload)
+	payload["team_id"] = g.Team
+	res, err := a.post(ctx, "/api/adk/llm/generateContent", g.Team, payload)
 	if err != nil {
 		return nil, err
 	}

@@ -18,9 +18,11 @@ type Flow struct {
 	ExpiresIn int    `json:"expires_in"`
 }
 type Status struct {
-	ExpiresAt int64  `json:"expires_at,omitempty"`
-	State     string `json:"status"`
-	Label     string `json:"account_label,omitempty"`
+	Teams     []string `json:"teams,omitempty"`
+	Models    []string `json:"models,omitempty"`
+	ExpiresAt int64    `json:"expires_at,omitempty"`
+	State     string   `json:"status"`
+	Label     string   `json:"account_label,omitempty"`
 }
 type Binding struct {
 	Key    string   `json:"api_key"`

@@ -38,6 +38,7 @@ func TestAccioBindingAndRestart(t *testing.T) {
 	a := makeProvider("42")
 	var renewals atomic.Int32
 	var challenge string
+	multi := false
 	access, refresh := randomID(), randomID()
 	transport := accioTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host != "phoenix-gw.alibaba.com" || r.URL.Scheme != "https" || r.Header.Get("Cookie") != "" || r.URL.RawQuery != "" {
@@ -61,6 +62,9 @@ func TestAccioBindingAndRestart(t *testing.T) {
 			data = fmt.Sprintf(`{"accessToken":%q,"refreshToken":%q,"expiresAt":%d}`, access, refresh, time.Now().Add(time.Hour).UnixMilli())
 		case "/api/team/queryUserTeams":
 			data = `[{"teamId":42,"status":"ACTIVE"},{"teamId":43,"status":"INACTIVE"}]`
+			if multi {
+				data = `[{"teamId":"42","status":"ACTIVE"},{"teamId":43,"status":"INACTIVE"},{"teamId":"44","status":"ACTIVE"}]`
+			}
 		case "/api/llm/config/v2":
 			require.Equal(t, "42", r.Header.Get("X-Team-Id"))
 			data = `[{"modelList":[{"visible":true,"modelCode":"A","modelDisplayName":"Test One"},{"visible":true,"modelCode":"B","modelDisplayName":"Test One"},{"visible":true,"modelCode":"auto"},{"modelCode":"invisible"}]}]`
@@ -93,6 +97,46 @@ func TestAccioBindingAndRestart(t *testing.T) {
 		require.Equal(t, 400, cb(u.Query().Get("state")))
 		return f.ID
 	}
+	t.Run("discover and persist selected team", func(t *testing.T) {
+		d := t.TempDir()
+		secret := randomID()
+		local := NewLocal("accio", d, secret, 8080)
+		settings := Setup{ClientID: "test-public-client", Callback: "https://example.org" + AccioCallbackPath, Region: "cn"}
+		require.NoError(t, local.Configure(settings))
+		p := local.active.accio
+		first := authorize(p, 200)
+		status, err := p.Poll(ctx, first)
+		require.NoError(t, err)
+		require.Equal(t, "ready", status.State)
+		require.Equal(t, []string{"test-one", "test-one-2"}, status.Models)
+		multi = true
+		defer func() { multi = false }()
+		id := authorize(p, 200)
+		status, err = p.Poll(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, []string{"42", "44"}, status.Teams)
+		require.Equal(t, "select_team", status.State)
+		require.Error(t, local.Commit(ctx, id))
+		require.Error(t, local.SelectTeam(ctx, id, "43"))
+		require.NoError(t, local.SelectTeam(ctx, id, "42"))
+		require.Error(t, local.SelectTeam(ctx, id, "44"))
+		b, err := p.Complete(ctx, id)
+		require.NoError(t, err)
+		require.NoError(t, local.Commit(ctx, id))
+		require.Error(t, local.Configure(settings))
+		file, err := os.ReadFile(filepath.Join(d, local.filename()))
+		require.NoError(t, err)
+		require.NotContains(t, string(file), settings.ClientID)
+		restored := NewLocal("accio", d, secret, 8080)
+		require.NotNil(t, restored.active)
+		g, err := restored.active.accio.load(ctx, b.Key)
+		require.NoError(t, err)
+		require.Equal(t, "42", g.Team)
+		require.NotEqual(t, local.key, restored.key)
+		wrong := NewLocal("accio", d, randomID(), 8080)
+		require.True(t, wrong.broken)
+		require.Error(t, wrong.Configure(settings))
+	})
 	bad := makeProvider("43")
 	badID := authorize(bad, 400)
 	_, err = bad.Complete(ctx, badID)
@@ -173,7 +217,7 @@ func TestAccioCleanup(t *testing.T) {
 	if err := os.WriteFile(path+".refresh", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if RemoveAccioGrant(a.dir, key) == nil {
+	if RemoveManagedGrant(a.dir, key) == nil {
 		t.Fatal("removed locked grant")
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -183,14 +227,14 @@ func TestAccioCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := RemoveAccioGrant(a.dir, key); err != nil {
+		if err := RemoveManagedGrant(a.dir, key); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("grant still present")
 	}
-	if RemoveAccioGrant(a.dir, "../bad") == nil {
+	if RemoveManagedGrant(a.dir, "../bad") == nil {
 		t.Fatal("invalid key accepted")
 	}
 }

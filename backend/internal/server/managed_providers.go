@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/managedbridge"
 	"github.com/gin-gonic/gin"
 )
@@ -47,5 +49,37 @@ func registerManagedBridges(v1 *gin.RouterGroup) {
 		v1.POST(path+"/managed/complete", h)
 		v1.GET(path+"/v1/models", h)
 		v1.POST(path+"/v1/chat/completions", h)
+	}
+}
+
+// Existing operator-managed URLs always take precedence over browser setup.
+func registerLocalProviders(v1 *gin.RouterGroup, h *admin.AccountHandler, cfg *config.Config) {
+	if h == nil || cfg == nil {
+		return
+	}
+	dir := os.Getenv("DATA_DIR")
+	if dir == "" {
+		dir = "/app/data"
+	}
+	for _, name := range []string{"accio", "workbuddy"} {
+		prefix := "SUB2API_MANAGED_" + strings.ToUpper(name) + "_"
+		if strings.TrimSpace(os.Getenv(prefix+"URL")) != "" {
+			continue
+		}
+		l := managedbridge.NewLocal(name, dir, cfg.JWT.Secret, cfg.Server.Port)
+		if l == nil {
+			continue
+		}
+		h.UseLocalProvider(name, l)
+		if name == "accio" {
+			v1.GET("/managed-providers/accio/callback", gin.WrapH(l))
+		}
+		path := "/internal/managed/" + name
+		bridge := gin.WrapH(http.StripPrefix("/api/v1"+path, l))
+		v1.POST(path+"/managed/start", bridge)
+		v1.GET(path+"/managed/status/:id", bridge)
+		v1.POST(path+"/managed/complete", bridge)
+		v1.GET(path+"/v1/models", bridge)
+		v1.POST(path+"/v1/chat/completions", bridge)
 	}
 }
