@@ -13,7 +13,13 @@ on:
       - '.github/workflows/backend-ci.yml'
       - '.github/workflows/apple-container-ci.yml'
       - '.github/workflows/security-scan.yml'
-  workflow_dispatch: # Always a dry run, even when started on a tag.
+  workflow_dispatch:
+    inputs:
+      recover_tag:
+        description: 'Unpublished vX.Y.Z to recover from main. Leave blank for dry run.'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -28,20 +34,32 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.recover_tag && '0' || '1' }}
       - id: plan
-        name: Resolve fork version (do not rewrite upstream VERSION)
+        name: Resolve and verify source revision
+        env:
+          RECOVER: ${{ inputs.recover_tag }}
         run: |
           set -euo pipefail
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
+          if [[ -n $RECOVER ]]; then
+            [[ $GITHUB_REF == refs/heads/main && $GITHUB_EVENT_NAME == workflow_dispatch ]]
+            [[ $RECOVER =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            git checkout --detach "refs/tags/$RECOVER"
+            git merge-base --is-ancestor HEAD "$GITHUB_SHA"
+            git diff --exit-code HEAD "$GITHUB_SHA" -- . ':(exclude).github/workflows/fork-release.yml'
+            version=${RECOVER#v}
+          elif [[ $GITHUB_REF_TYPE == tag ]]; then
             [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
             version=${GITHUB_REF_NAME#v}
           else
             version=0.0.0-dev.${GITHUB_RUN_NUMBER}
           fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v6
         with:
@@ -73,9 +91,11 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       VERSION: ${{ needs.frontend.outputs.version }}
+      SOURCE_SHA: ${{ needs.frontend.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
@@ -92,15 +112,15 @@ jobs:
           sh deploy/tests/docker-fork-runtime-test.sh
           SUB2API_FORK_TAG="v$VERSION" POSTGRES_PASSWORD=test docker compose -f deploy/docker-compose.local.yml -f deploy/docker-compose.fork.yml config -q
           go -C backend test -tags unit ./internal/service ./internal/managedbridge ./internal/handler/admin ./internal/server ./internal/server/routes ./internal/repository -run '^Test(UpdateService|ForkUpdate|Managed|Accio|WorkBuddy|GitHubRelease)'
-          flags="-s -w -X main.Version=$VERSION -X main.BuildType=release -X main.Commit=$GITHUB_SHA -X main.Date=$(date -u +%FT%TZ)"
+          flags="-s -w -X main.Version=$VERSION -X main.BuildType=release -X main.Commit=$SOURCE_SHA -X main.Date=$(date -u +%FT%TZ)"
           mkdir -p "dist/linux_$ARCH"
           CGO_ENABLED=0 go -C backend build -trimpath -tags embed -ldflags "$flags" -o "../dist/linux_$ARCH/sub2api" ./cmd/server
           tar -C "dist/linux_$ARCH" -czf "sub2api_${VERSION}_linux_${ARCH}.tar.gz" sub2api
       - name: Smoke-test the native container with a fresh runtime volume
         run: |
           set -euo pipefail
-          docker build -f Dockerfile.fork --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" -t fork-test .
-          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime fork-test -version 2>&1 | grep -F "Sub2API $VERSION (commit: $GITHUB_SHA,"
+          docker build -f Dockerfile.fork --build-arg VERSION="$VERSION" --build-arg COMMIT="$SOURCE_SHA" -t fork-test .
+          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime fork-test -version 2>&1 | grep -F "Sub2API $VERSION (commit: $SOURCE_SHA,"
       - name: Export the tested image for installations without registry access
         run: |
           set -euo pipefail
@@ -110,7 +130,7 @@ jobs:
           docker save "$image" | gzip -1 > "$archive"
           gzip -t "$archive"
           docker load -i "$archive"
-          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime "$image" -version 2>&1 | grep -F "Sub2API $VERSION (commit: $GITHUB_SHA,"
+          docker run --rm -e SUB2API_PERSIST_UPDATES=1 -v /app/runtime "$image" -version 2>&1 | grep -F "Sub2API $VERSION (commit: $SOURCE_SHA,"
       - uses: actions/upload-artifact@v7
         with:
           name: fork-linux-${{ matrix.arch }}
@@ -122,7 +142,7 @@ jobs:
           retention-days: 3
 
   publish:
-    if: github.repository == 'Drsakura/sub2api' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    if: github.repository == 'Drsakura/sub2api' && ((github.event_name == 'push' && github.ref_type == 'tag' && github.event.created) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recover_tag != ''))
     needs: [frontend, linux]
     runs-on: ubuntu-24.04
     concurrency: fork-publish
@@ -131,23 +151,26 @@ jobs:
       packages: write
     env:
       VERSION: ${{ needs.frontend.outputs.version }}
+      SOURCE_SHA: ${{ needs.frontend.outputs.commit }}
+      RELEASE_TAG: v${{ needs.frontend.outputs.version }}
       IMAGE: ghcr.io/drsakura/sub2api
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.frontend.outputs.commit }}
           persist-credentials: false
       - name: Accept new numeric tags on the current main commit only
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ $GITHUB_REF_NAME == "v$VERSION" ]]
-          [[ $(git rev-parse HEAD) == "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" ]]
-          [[ $(git rev-parse HEAD) == "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" ]]
+          [[ $RELEASE_TAG == "v$VERSION" ]]
+          [[ $GITHUB_SHA == "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" ]]
+          [[ $(git rev-parse HEAD) == "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" ]]
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.prerelease == false) | .tag_name')
           while read -r tag; do
             [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-            if [[ $tag == "$GITHUB_REF_NAME" ]] || ! printf '%s\n' "$tag" "$GITHUB_REF_NAME" | sort -VC; then
+            if [[ $tag == "$RELEASE_TAG" ]] || ! printf '%s\n' "$tag" "$RELEASE_TAG" | sort -VC; then
               echo "::error::Version must exceed $tag"; exit 1
             fi
           done <<< "$releases"
@@ -200,8 +223,8 @@ jobs:
       - name: Publish the multi-architecture image to this fork only
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.fork \
-            --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" \
-            --tag "$IMAGE:$GITHUB_REF_NAME" --push .
+            --build-arg VERSION="$VERSION" --build-arg COMMIT="$SOURCE_SHA" \
+            --tag "$IMAGE:$RELEASE_TAG" --push .
       - name: Publish the verified release and advance latest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -209,7 +232,7 @@ jobs:
           set -euo pipefail
           files=(assets/sub2api{,-docker}_"${VERSION}"_linux_{amd64,arm64}.tar.gz assets/checksums.txt deploy/docker-compose.fork.yml)
           if [[ -f assets/checksums.txt.sig ]]; then files+=(assets/checksums.txt.sig); fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "Sub2API 中文版 $GITHUB_REF_NAME" --generate-notes \
-            --notes "镜像：$IMAGE:$GITHUB_REF_NAME 。无法拉取时请使用对应架构的 sub2api-docker 压缩包。 [部署和回退](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/deploy/FORK.md) · [Accio Team 与 WorkBuddy 接入条件](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/managed-providers.md)。新增供应商默认关闭，真实授权及扣费需自行验证。" "${files[@]}"
-          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$GITHUB_REF_NAME"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Sub2API 中文版 $RELEASE_TAG" --generate-notes \
+            --notes "镜像：$IMAGE:$RELEASE_TAG 。无法拉取时请使用对应架构的 sub2api-docker 压缩包。 [部署和回退](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/deploy/FORK.md) · [Accio Team 与 WorkBuddy 接入条件](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/managed-providers.md)。新增供应商默认关闭，真实授权及扣费需自行验证。" "${files[@]}"
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$RELEASE_TAG"
