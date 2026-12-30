@@ -242,8 +242,10 @@ func (flows *managedFlows) lookup(c *gin.Context, id string, lock bool) (*manage
 }
 
 type managedStatus struct {
-	Status string `json:"status"`
-	Label  string `json:"account_label,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Seconds   int    `json:"expires_in,omitempty"`
+	Status    string `json:"status"`
+	Label     string `json:"account_label,omitempty"`
 }
 
 func (a *managedAdapter) status(ctx context.Context, flow *managedFlow) (managedStatus, error) {
@@ -274,6 +276,20 @@ func (h *AccountHandler) ManagedProviderStatus(c *gin.Context) {
 		return
 	}
 	result, err := a.status(c.Request.Context(), f)
+	result.Seconds = 0
+	if err == nil && f.provider == "workbuddy" && result.Status == "ready" && result.ExpiresAt > 0 {
+		h.managedFlows.mu.Lock()
+		now := time.Now()
+		if !f.busy && now.Before(f.deadline) {
+			f.deadline = time.Unix(min(result.ExpiresAt, now.Unix()+600), 0)
+		}
+		result.Seconds = int(time.Until(f.deadline) / time.Second)
+		h.managedFlows.mu.Unlock()
+		if result.Seconds <= 0 {
+			result = managedStatus{Status: "failed"}
+		}
+	}
+	result.ExpiresAt = 0
 	if !response.ErrorFrom(c, err) {
 		response.Success(c, result)
 	}

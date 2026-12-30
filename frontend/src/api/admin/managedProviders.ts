@@ -11,6 +11,7 @@ interface Authorization {
 interface AuthorizationStatus {
   status: 'pending' | 'ready' | 'failed'
   account_label?: string
+  expires_in?: number
 }
 
 export const managedProviderAPI = {

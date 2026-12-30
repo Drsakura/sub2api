@@ -161,3 +161,44 @@ func TestManagedBridgeLoopbackOnly(t *testing.T) {
 		require.NotContains(t, w.Body.String(), key)
 	}
 }
+
+func TestAccioCleanup(t *testing.T) {
+	a := &Accio{dir: t.TempDir()}
+	key := randomID()
+	if err := a.save(key, &accioGrant{}); err != nil {
+		t.Fatal(err)
+	}
+	file, _, _, _ := a.vault(key)
+	path := filepath.Join(a.dir, file)
+	if err := os.WriteFile(path+".refresh", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if RemoveAccioGrant(a.dir, key) == nil {
+		t.Fatal("removed locked grant")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".refresh"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := RemoveAccioGrant(a.dir, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("grant still present")
+	}
+	if RemoveAccioGrant(a.dir, "../bad") == nil {
+		t.Fatal("invalid key accepted")
+	}
+}
+func TestAccioReasoningAccounting(t *testing.T) {
+	for _, tc := range []struct{ total, want int64 }{{14, 4}, {16, 6}, {17, 4}} {
+		u := accioUsage{"total_tokens": tc.total, "prompt_tokens": 10, "completion_tokens": 4, "reasoning_tokens": 2}
+		if u.result()["completion_tokens"] != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}

@@ -94,6 +94,10 @@ async function start() {
         if (result.status === 'pending') {
           pollTimer = window.setTimeout(poll, 2500)
         } else if (result.status === 'ready') {
+          if (result.expires_in && result.expires_in > 0) {
+            window.clearTimeout(expiration)
+            expiration = window.setTimeout(() => reset(t('admin.accounts.managed.expired')), result.expires_in * 1000)
+          }
           state.value = 'ready'
           href.value = ''
           accountLabel.value = result.account_label || ''

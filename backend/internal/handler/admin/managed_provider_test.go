@@ -107,7 +107,7 @@ func TestManagedProviderFlow(t *testing.T) {
 					_ = out.Encode(gin.H{"flow_id": "adapter-secret-handle", "authorization_url": "https://login.example.org/auth?state=abc", "expires_in": 3600, "private": "raw-status-secret"})
 				case "GET /managed/status/adapter-secret-handle":
 					if ready.Load() {
-						_ = out.Encode(gin.H{"status": "ready", "account_label": "team 1", "private": "raw-status-secret"})
+						_ = out.Encode(gin.H{"status": "ready", "expires_at": time.Now().Add(10 * time.Minute).Unix(), "account_label": "team 1", "private": "raw-status-secret"})
 					} else {
 						_ = out.Encode(gin.H{"status": "pending", "account_label": "raw-status-secret"})
 					}
@@ -146,7 +146,15 @@ func TestManagedProviderFlow(t *testing.T) {
 			managedCall(t, r, "mine", prefix+"complete", body, 409)
 			require.Zero(t, claims.Load())
 			ready.Store(true)
-			require.Equal(t, "team 1", managedCall(t, r, "mine", prefix+"status/"+flow, "", 200)["account_label"])
+			h.managedFlows.entries[flow].deadline = time.Now().Add(15 * time.Second)
+			status := managedCall(t, r, "mine", prefix+"status/"+flow, "", 200)
+			require.Equal(t, "team 1", status["account_label"])
+			if name == "workbuddy" {
+				require.Greater(t, status["expires_in"].(float64), 590.)
+				require.Greater(t, time.Until(h.managedFlows.entries[flow].deadline), 9*time.Minute)
+			} else {
+				require.NotContains(t, status, "expires_in")
+			}
 			managedCall(t, r, "mine", prefix+"complete", strings.Replace(body, `"priority":7`, `"rate_multiplier":-1`, 1), 400)
 			data := managedCall(t, r, "mine", prefix+"complete", body, 200)
 			require.Equal(t, name, data["extra"].(map[string]any)["managed_provider"])

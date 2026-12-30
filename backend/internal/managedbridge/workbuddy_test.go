@@ -123,7 +123,7 @@ func TestWorkBuddyPoolBinding(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			s, err := wb.Poll(ctx, f.ID)
-			if err != nil || s.State != "ready" || !strings.Contains(s.Label, "pool") {
+			if err != nil || s.State != "ready" || s.ExpiresAt < time.Now().Unix()+590 || !strings.Contains(s.Label, "pool") {
 				t.Errorf("expected pool: %+v %v", s, err)
 			}
 		}()

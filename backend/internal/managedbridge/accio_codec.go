@@ -276,11 +276,17 @@ func (u accioUsage) record(frame accioObject) {
 }
 
 func (u accioUsage) result() accioObject {
+	// Some upstreams count reasoning separately. Only include it when
+	// the reported total confirms it was omitted from candidate tokens.
+	completion := u["completion_tokens"]
 	total, ok := u["total_tokens"]
+	if reasoning := u["reasoning_tokens"]; ok && reasoning > 0 && total == u["prompt_tokens"]+completion+reasoning {
+		completion += reasoning
+	}
 	if !ok {
 		total = u["prompt_tokens"] + u["completion_tokens"]
 	}
-	out := accioObject{"prompt_tokens": u["prompt_tokens"], "completion_tokens": u["completion_tokens"], "total_tokens": total}
+	out := accioObject{"prompt_tokens": u["prompt_tokens"], "completion_tokens": completion, "total_tokens": total}
 	details := accioObject{}
 	for _, k := range []string{"cached_tokens", "cache_write_tokens"} {
 		if v, ok := u[k]; ok {

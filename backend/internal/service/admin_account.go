@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -581,6 +582,16 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := validateManagedProviderCreate(input); err != nil {
 		return nil, err
 	}
+	var persisted bool
+	if input.ManagedProvider == "accio" {
+		key := localAccioBinding(&Account{Extra: input.Extra, Credentials: input.Credentials})
+		defer func() {
+			if !persisted {
+				s.scheduleGrantCleanup(key, 16*time.Minute)
+			}
+		}()
+	}
+
 	accountExtra, err := normalizeOpenAILongContextBillingExtra(input.Platform, input.Extra)
 	if err != nil {
 		return nil, err
@@ -648,14 +659,39 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
-	if err := s.accountRepo.Create(ctx, account); err != nil {
-		return nil, err
-	}
-
-	// 绑定分组
-	if len(groupIDs) > 0 {
-		if err := s.accountRepo.BindGroups(ctx, account.ID, groupIDs); err != nil {
+	if input.ManagedProvider == "workbuddy" {
+		workBuddyCreateMu.Lock()
+		defer workBuddyCreateMu.Unlock()
+		used, err := s.managedKeyInUse(ctx, "workbuddy", account.GetCredential("api_key"))
+		if err != nil {
 			return nil, err
+		}
+		if used {
+			return nil, infraerrors.Conflict("WORKBUDDY_POOL_ALREADY_BOUND", "该 WorkBuddy 账号池已绑定，请使用已有账号")
+		}
+	}
+	if input.ManagedProvider != "" {
+		// Persist the binding and its groups together. A failed group write
+		// must not block retries with a partially created pool.
+		if s.accountDuplicateRepo == nil {
+			return nil, errors.New("transactional account repository unavailable")
+		}
+		groups := make([]AccountGroup, len(groupIDs))
+		for i, id := range groupIDs {
+			groups[i] = AccountGroup{GroupID: id, Priority: i + 1}
+		}
+		if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, account, groups); err != nil {
+			return nil, err
+		}
+		persisted = true
+	} else {
+		if err := s.accountRepo.Create(ctx, account); err != nil {
+			return nil, err
+		}
+		if len(groupIDs) > 0 {
+			if err := s.accountRepo.BindGroups(ctx, account.ID, groupIDs); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1603,6 +1639,14 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 }
 
 func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
+	var grantKey string
+	if os.Getenv("SUB2API_MANAGED_ACCIO_URL") != "" {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		grantKey = localAccioBinding(account)
+	}
 	// 级联删除 spark 影子账号（先删影子，再删母账号）
 	shadows, err := s.accountRepo.ListShadowsByParent(ctx, id)
 	if err != nil {
@@ -1617,6 +1661,7 @@ func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
 		return err
 	}
 	AfterAccountCommit(ctx, func(context.Context) {
+		s.scheduleGrantCleanup(grantKey, 0)
 		s.invalidateOpenAIVideoOptInCache()
 	})
 	return nil

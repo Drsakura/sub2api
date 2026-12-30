@@ -209,6 +209,7 @@ func (w *workBuddy) Poll(ctx context.Context, id string) (Status, error) {
 	} else {
 		f.status = Status{State: "ready", Label: "WorkBuddy (" + w.realm + " pool)"}
 		f.expires = time.Now().Add(wbFlowTTL)
+		f.status.ExpiresAt = f.expires.Unix()
 	}
 	f.state = ""
 	return f.status, nil

@@ -70,6 +70,35 @@ func (a *Accio) save(key string, g *accioGrant) error {
 	return root.Rename(tmp, path)
 }
 
+// RemoveAccioGrant removes only the grant addressed by a binding key.
+// Share the refresh lock so an in-flight refresh cannot recreate it.
+func RemoveAccioGrant(dir, key string) error {
+	path, _, _, err := (&Accio{}).vault(key)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	lock := path + ".refresh"
+	f, err := root.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	defer func() { _ = root.Remove(lock) }()
+	err = root.Remove(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 func (a *Accio) load(ctx context.Context, key string) (*accioGrant, error) {
 	path, box, aad, err := a.vault(key)
 	if err != nil {

@@ -1,13 +1,69 @@
 package service
 
 import (
+	"context"
+	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/managedbridge"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 )
 
 const managedProviderKey = "managed_provider"
+
+// The fork Compose deployment runs a single application process.
+var workBuddyCreateMu sync.Mutex
+
+func (s *adminServiceImpl) managedKeyInUse(ctx context.Context, provider, key string) (bool, error) {
+	accounts, err := s.accountRepo.ListAllWithFilters(ctx, PlatformOpenAI, AccountTypeAPIKey, "", "", 0, "")
+	if err != nil {
+		return false, err
+	}
+	for i := range accounts {
+		if accounts[i].Extra[managedProviderKey] == provider && accounts[i].GetCredential("api_key") == key {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func localAccioBinding(a *Account) string {
+	if a == nil || a.Extra[managedProviderKey] != "accio" || !strings.HasSuffix(a.GetCredential("base_url"), "/api/v1/internal/managed/accio/v1") {
+		return ""
+	}
+	return a.GetCredential("api_key")
+}
+
+// Delay past the maximum authorization lifetime so a failed save can be retried.
+func (s *adminServiceImpl) scheduleGrantCleanup(key string, delay time.Duration) {
+	if key == "" {
+		return
+	}
+	time.AfterFunc(delay, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		used, err := s.managedKeyInUse(ctx, "accio", key)
+		if used {
+			return
+		}
+		if err == nil {
+			dir := os.Getenv("DATA_DIR")
+			if dir == "" {
+				dir = "/app/data"
+			}
+			err = managedbridge.RemoveAccioGrant(filepath.Join(dir, "managed-accio"), key)
+		}
+		if err != nil {
+			slog.Warn("Accio grant cleanup skipped; check account database and grant locks")
+		}
+	})
+}
 
 var errManagedProviderImmutable = infraerrors.BadRequest("MANAGED_PROVIDER_BINDING_IMMUTABLE", "Managed provider routing and credentials are fixed by authorization; add a new account to change the binding")
 
